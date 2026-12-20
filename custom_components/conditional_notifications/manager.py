@@ -6,7 +6,7 @@ import asyncio
 import logging
 import math
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -148,8 +148,7 @@ class NotificationManager:
     async def async_initialize(self) -> None:
         self._shutting_down = False
         await self.store.async_load()
-        self._prune_history()
-        quarantined = False
+        needs_save = self._prune_history()
         for record in list(self.store.records.values()):
             try:
                 normalized = validate_definition(record.definition)
@@ -168,14 +167,14 @@ class NotificationManager:
                     runtime.cancel()
                 self.store.records.pop(record.id, None)
                 self.store.invalid_records.append(record.as_dict())
-                quarantined = True
+                needs_save = True
                 _LOGGER.warning(
                     "Ignoring invalid persisted Conditional Notifications record %s: %s",
                     record.id,
                     err,
                 )
                 continue
-        if quarantined:
+        if needs_save:
             await self.store.async_save()
 
     async def async_shutdown(self) -> None:
@@ -253,14 +252,11 @@ class NotificationManager:
             maximum=int(self.options["history_max_records"]),
         )
 
-    def _prune_history(self) -> None:
-        if self.store.history:
-            latest = self.store.history.pop()
-            self.store.add_history(
-                latest,
-                days=int(self.options["history_retention_days"]),
-                maximum=int(self.options["history_max_records"]),
-            )
+    def _prune_history(self) -> bool:
+        return bool(self.store.history) and self.store.prune_history(
+            days=int(self.options["history_retention_days"]),
+            maximum=int(self.options["history_max_records"]),
+        )
 
     def _validate_templates(self, definition: dict[str, Any]) -> None:
         for field in (
@@ -621,6 +617,56 @@ class NotificationManager:
 
         runtime.schedule_duration(index, seconds, duration_done)
 
+    async def _async_setup_window(
+        self, record: NotificationRecord, runtime: RuntimeSubscriptions
+    ) -> bool:
+        """Arm timers on the HA event loop and report whether to attach triggers."""
+
+        def is_current() -> bool:
+            return (
+                not runtime.cancelled
+                and self._runtimes.get(record.id) is runtime
+                and self.store.records.get(record.id) is record
+                and record.revision == runtime.revision
+            )
+
+        now = dt_util.now()
+        expires = parse_datetime(record.definition.get("expires_at"))
+        if expires:
+            delay = (expires - now).total_seconds()
+            if delay <= 0:
+                await self._async_expire(record.id, runtime.revision)
+                return False
+
+            @callback
+            def expire(_: datetime) -> None:
+                if is_current():
+                    self._schedule_task(self._async_expire(record.id, runtime.revision))
+
+            runtime.add(async_call_later(self.hass, delay, expire))
+
+        if (
+            not record.enabled
+            or record.paused
+            or record.status in {"expired", "disabled", "resolved", "error"}
+        ):
+            return False
+
+        available = parse_datetime(record.definition.get("available_from"))
+        if available and available > now:
+            record.status = "watching"
+
+            @callback
+            def start_watching(_: datetime) -> None:
+                if is_current():
+                    self._schedule_task(self.async_rebuild(record))
+
+            runtime.add(
+                async_call_later(self.hass, (available - now).total_seconds(), start_watching)
+            )
+            return False
+        return True
+
     async def async_rebuild(
         self,
         record: NotificationRecord,
@@ -637,36 +683,7 @@ class NotificationManager:
             old.cancel()
         runtime = RuntimeSubscriptions(self.hass, record.id, record.revision)
         self._runtimes[record.id] = runtime
-        now = dt_util.now()
-        expires = parse_datetime(record.definition.get("expires_at"))
-        if expires:
-            delay = (expires - now).total_seconds()
-            if delay <= 0:
-                await self._async_expire(record.id, record.revision)
-                return
-            runtime.add(
-                async_call_later(
-                    self.hass,
-                    delay,
-                    lambda _: self._schedule_task(self._async_expire(record.id, record.revision)),
-                )
-            )
-        if (
-            not record.enabled
-            or record.paused
-            or record.status in {"expired", "disabled", "resolved", "error"}
-        ):
-            return
-        available = parse_datetime(record.definition.get("available_from"))
-        if available and available > now:
-            record.status = "watching"
-            runtime.add(
-                async_call_later(
-                    self.hass,
-                    (available - now).total_seconds(),
-                    lambda _: self._schedule_task(self.async_rebuild(record)),
-                )
-            )
+        if not await self._async_setup_window(record, runtime):
             return
         for index, definition in enumerate(record.definition["triggers"]):
 

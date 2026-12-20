@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from .conditions import is_unknown_state, state_value
 from .delivery import async_clear
 from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificationManager
 from .manager import NotFound, NotificationManager
-from .models import NotificationRecord, parse_datetime, utc_iso
+from .models import NotificationRecord, utc_iso
 from .native_automation import (
     async_attach_native_resolution_trigger,
     async_attach_native_trigger,
@@ -82,8 +83,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         """Load both legacy and native definitions without migrating stored records."""
         self._shutting_down = False
         await self.store.async_load()
-        self._prune_history()
-        quarantined = False
+        needs_save = self._prune_history()
         for record in list(self.store.records.values()):
             try:
                 normalized = await self._async_validate_definition_for_owner(
@@ -105,25 +105,25 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 self.store.invalid_records.append(record.as_dict())
                 field = err.field if isinstance(err, DefinitionError) else "definition"
                 self.store.invalid_reasons[record.id] = f"Validation failed at {field}"
-                quarantined = True
+                needs_save = True
                 _LOGGER.warning(
                     "Ignoring invalid persisted Conditional Notifications record %s: %s",
                     record.id,
                     err,
                 )
-        if quarantined:
+        if needs_save:
             await self.store.async_save()
+
+        @callback
+        def prune_history(_: datetime) -> None:
+            self._schedule_task(self._async_prune_retained_history())
+
         self._retention_unsubscribe = async_track_time_interval(
-            self.hass,
-            lambda _: self._schedule_task(self._async_prune_retained_history()),
-            timedelta(hours=1),
+            self.hass, prune_history, timedelta(hours=1)
         )
 
     async def _async_prune_retained_history(self) -> None:
-        if self.store.prune_history(
-            days=int(self.options["history_retention_days"]),
-            maximum=int(self.options["history_max_records"]),
-        ):
+        if self._prune_history():
             await self.store.async_save()
             self._broadcast("history_pruned", None, "")
 
@@ -313,40 +313,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         self._runtimes[record.id] = runtime
 
         try:
-            now = dt_util.now()
-            expires = parse_datetime(record.definition.get("expires_at"))
-            if expires:
-                delay = (expires - now).total_seconds()
-                if delay <= 0:
-                    await self._async_expire(record.id, record.revision)
-                    return
-                runtime.add(
-                    async_call_later(
-                        self.hass,
-                        delay,
-                        lambda _: self._schedule_task(
-                            self._async_expire(record.id, record.revision)
-                        ),
-                    )
-                )
-
-            if (
-                not record.enabled
-                or record.paused
-                or record.status in {"expired", "disabled", "resolved", "error"}
-            ):
-                return
-
-            available = parse_datetime(record.definition.get("available_from"))
-            if available and available > now:
-                record.status = "watching"
-                runtime.add(
-                    async_call_later(
-                        self.hass,
-                        (available - now).total_seconds(),
-                        lambda _: self._schedule_task(self.async_rebuild(record)),
-                    )
-                )
+            if not await self._async_setup_window(record, runtime):
                 return
 
             runtime.native_condition_checkers = await async_build_native_condition_checkers(
