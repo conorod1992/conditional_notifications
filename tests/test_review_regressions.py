@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from custom_components.conditional_notifications.const import DEFAULT_OPTIONS
@@ -21,7 +21,8 @@ from custom_components.conditional_notifications.native_security import (
 )
 from custom_components.conditional_notifications.validation import DefinitionError
 from homeassistant import loader
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntries
+from homeassistant.core import HassJob, HomeAssistant, is_callback
 from homeassistant.helpers import condition as condition_helper
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -36,6 +37,8 @@ async def native_manager(tmp_path, monkeypatch):
     loader.async_setup(hass)
     await trigger_helper.async_setup(hass)
     await condition_helper.async_setup(hass)
+    hass.config_entries = ConfigEntries(hass, {})
+    await hass.config_entries.async_initialize()
     dr.async_setup(hass)
     await dr.async_load(hass, load_empty=True)
     await er.async_load(hass, load_empty=True)
@@ -427,3 +430,84 @@ async def test_options_flow_lists_companion_services_and_preserves_legacy_defaul
         {"persistent_notification": True, "notify_services": ["notify.mobile_app_phone"]}
     )
     assert saved["data"]["delivery"]["notify_services"] == ["notify.mobile_app_phone"]
+
+
+async def test_retention_runs_on_loop_and_persists_startup_cleanup(native_manager, monkeypatch):
+    manager = native_manager
+    manager.store.async_load = AsyncMock()
+    manager.store.async_save = AsyncMock()
+    old = HistoryItem.create("watch", "created", "old")
+    old.timestamp = (dt_util.now() - timedelta(days=1000)).isoformat()
+    recent = HistoryItem.create("watch", "created", "recent")
+    manager.store.history = [old, recent]
+    interval = Mock()
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.native_manager.async_track_time_interval",
+        interval,
+    )
+    await manager.async_initialize()
+    assert manager.store.history == [recent]
+    manager.store.async_save.assert_awaited_once()
+    hass, action, period = interval.call_args.args
+    assert period == timedelta(hours=1)
+    assert is_callback(action)
+    manager.store.history.append(old)
+    hass.async_run_hass_job(HassJob(action), dt_util.now())
+    await hass.async_block_till_done()
+    assert manager.store.history == [recent]
+    assert manager.store.async_save.await_count == 2
+
+
+@pytest.mark.parametrize("field", ["expires_at", "available_from"])
+async def test_window_timer_is_loop_bound_and_revision_owned(native_manager, monkeypatch, field):
+    manager = native_manager
+    timer = Mock()
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.manager.async_call_later", timer
+    )
+    now = dt_util.now()
+    watch = NotificationRecord.create(
+        definition(
+            {"type": "named", "trigger_id": "start"},
+            **{field: (now + timedelta(hours=1)).isoformat()},
+        ),
+        None,
+    )
+    manager.store.records[watch.id] = watch
+    await manager.async_rebuild(watch)
+    hass, _, action = timer.call_args.args
+    assert is_callback(action)
+    operation = AsyncMock()
+    monkeypatch.setattr(
+        manager, "_async_expire" if field == "expires_at" else "async_rebuild", operation
+    )
+    hass.async_run_hass_job(HassJob(action), now)
+    await hass.async_block_till_done()
+    operation.assert_awaited_once()
+    # Edits advance the revision before storage finishes and old timers are detached.
+    watch.revision += 1
+    hass.async_run_hass_job(HassJob(action), now)
+    await hass.async_block_till_done()
+    operation.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["delete", "expire"])
+async def test_partial_matches_are_released_when_watch_ends(native_manager, operation):
+    manager = native_manager
+    watch = NotificationRecord.create(
+        definition(
+            triggers=[{"type": "named", "trigger_id": name} for name in ("first", "second")],
+            match="all_within",
+            match_window=60,
+        ),
+        None,
+    )
+    manager.store.records[watch.id] = watch
+    await manager.async_rebuild(watch)
+    await manager._async_trigger(watch.id, watch.revision, {"type": "named", "trigger_index": 0})
+    assert manager._correlation_store()
+    if operation == "delete":
+        await manager.async_delete(watch)
+    else:
+        await manager._async_expire(watch.id, watch.revision)
+    assert not manager._correlation_store()

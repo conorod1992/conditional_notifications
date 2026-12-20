@@ -13,6 +13,7 @@ from .delivery import async_clear
 from .manager import NotificationManager
 from .models import NotificationRecord, duration_seconds, parse_datetime, utc_iso
 from .security import async_validate_observation_access
+from .triggers import RuntimeSubscriptions
 from .validation import DefinitionError, validate_definition
 
 
@@ -32,6 +33,19 @@ class LifecycleNotificationManager(NotificationManager):
         store = self._correlation_store()
         for key in [key for key in store if key[0] == record_id]:
             store.pop(key, None)
+
+    async def _async_setup_window(
+        self, record: NotificationRecord, runtime: RuntimeSubscriptions
+    ) -> bool:
+        """Release partial matches when a watch expires, is deleted or unloads."""
+        if record.definition.get("match") == "all_within":
+            key = (record.id, runtime.revision)
+
+            def clear_matches() -> None:
+                self._correlation_store().pop(key, None)
+
+            runtime.add(clear_matches)
+        return await super()._async_setup_window(record, runtime)
 
     @staticmethod
     def _definition_is_semantic_change(
@@ -54,6 +68,8 @@ class LifecycleNotificationManager(NotificationManager):
             return trigger
 
         current = now or dt_util.now()
+        if not record.is_temporally_active(current):
+            return None
         trigger_count = len(record.definition.get("triggers", []))
         try:
             index = int(trigger["trigger_index"])

@@ -179,3 +179,14 @@ async def test_match_current_state_seeds_every_correlated_state_trigger():
     assert instance._async_trigger.await_count == 2
     contexts = [call.args[2] for call in instance._async_trigger.await_args_list]
     assert [context["trigger_index"] for context in contexts] == [0, 1]
+
+
+def test_out_of_hours_trigger_cannot_complete_a_pair_after_opening():
+    instance = manager()
+    watch = record()
+    watch.definition["active_window"] = {"start": "09:00", "end": "17:00"}
+    opening = datetime(2026, 7, 1, 9, tzinfo=UTC)
+    first, second = trigger(0, "door"), trigger(1, "motion")
+    assert instance._correlate_trigger(watch, first, opening - timedelta(seconds=1)) is None
+    assert instance._correlate_trigger(watch, second, opening) is None
+    assert instance._correlate_trigger(watch, first, opening + timedelta(seconds=1))
