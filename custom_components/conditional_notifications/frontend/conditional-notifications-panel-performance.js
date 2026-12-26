@@ -19,6 +19,80 @@ function withTimeout(promise, timeoutMs = LOAD_TIMEOUT_MS) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+const PAGE_SIZE = 200;
+
+export function effectiveDelivery(definition, preferences, canUseServices) {
+  const delivery =
+    definition.delivery?.use_defaults === false
+      ? definition.delivery
+      : preferences?.delivery;
+  if (!delivery) return {};
+  const targets = new Set([
+    ...(delivery.persistent_notification ? ["Home Assistant"] : []),
+    ...(delivery.notify_entities || []).filter(Boolean),
+    ...(delivery.assist_satellites || []).filter(Boolean),
+  ]);
+  const { names, invalid } = BasePanel.serviceTargets(delivery);
+  if (canUseServices) {
+    for (const name of names) targets.add(name);
+  }
+  const summary = { destinations: [...targets].join(", ") || "None" };
+  if (!targets.size) {
+    summary.warning = names.size
+      ? "No usable delivery target. Legacy services require an administrator-owned watch. Choose a notify entity or a persistent notification."
+      : "No delivery target is configured. Choose a destination or change the defaults.";
+  } else if (names.size && !canUseServices) {
+    summary.warning =
+      "Legacy services require an administrator-owned watch. Other selected channels can still deliver.";
+  }
+  if (invalid) {
+    summary.warning = [
+      "Invalid notify service name. Check the service targets.",
+      summary.warning,
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  return summary;
+}
+
+function historyRequest(panel, before) {
+  const request = { type: `${WS}/history`, limit: PAGE_SIZE };
+  if (before) request.before = before;
+  else if (panel.historyLoaded && panel.history[0]?.id)
+    request.since = panel.history[0].id;
+  return request;
+}
+
+export function applyHistoryPage(panel, response, request) {
+  // A legacy response is a complete array. New responses are newest first.
+  if (Array.isArray(response)) {
+    panel.history = response;
+    panel.historyTotal = response.length;
+    panel.historyCursor = null;
+  } else {
+    const { items, total, reset } = response;
+    const merge = !reset && (request.before || request.since);
+    const rows = !merge
+      ? items
+      : request.before
+        ? [...panel.history, ...items]
+        : [...items, ...panel.history];
+    panel.history = [
+      ...new Map(rows.map((item) => [item.id, item])).values(),
+    ].slice(0, total);
+    panel.historyTotal = total;
+    panel.historyCursor =
+      panel.history.length < total ? panel.history.at(-1)?.id : null;
+    if (reset) panel.historyVisibleCount = PAGE_SIZE;
+    else if (request.before)
+      panel.historyVisibleCount =
+        (panel.historyVisibleCount || PAGE_SIZE) + PAGE_SIZE;
+  }
+  panel.historyLoaded = true;
+  panel.historyLoadError = "";
+}
+
 export function patchRecords(records, payload) {
   if (!payload || payload.event === "reloaded") {
     return { records, requiresRefresh: true };
@@ -42,14 +116,72 @@ export function patchRecords(records, payload) {
 }
 
 class ConditionalNotificationsPanel extends BasePanel {
+  applyHass(value) {
+    const previous = this.hass?.user;
+    if (
+      previous &&
+      (previous.id !== value?.user?.id ||
+        previous.is_admin !== value?.user?.is_admin)
+    ) {
+      // The same element can be reused after a sign-in or a permissions change.
+      this.clearLiveSubscription();
+      this.resetHistory();
+      this.metadataPromise = this.loadPromise = this.refreshPromise = undefined;
+      this.refreshGeneration = (this.refreshGeneration || 0) + 1;
+      this.loadGeneration = (this.loadGeneration || 0) + 1;
+      this.preferences = this.editor = this.detailId = null;
+      this.records = [];
+      this.quarantined = [];
+      this.search = this.toast = "";
+      this.tab = "active";
+      this.loaded = this.dirty = this.editorSaving = false;
+      this._conditionalNotificationsSavePromise = undefined;
+      this.loading = true;
+      this.render();
+    }
+    super.applyHass(value);
+  }
+
+  handleConnectionReady() {
+    // Permission and retention changes may have happened while offline.
+    this.resetHistory();
+    this.metadataPromise = undefined;
+    const ready = super.handleConnectionReady();
+    if (this.tab === "history") void this.ensureHistoryLoaded();
+    return ready;
+  }
+
+  preview(definition) {
+    const preview = super.preview(definition);
+    if (this.editor?.definition === definition) {
+      const ownerId = this.editor.original?.owner_id;
+      const canUseServices =
+        ownerId === null ||
+        (this.hass?.user?.is_admin &&
+          (!ownerId ||
+            ownerId === this.hass.user.id ||
+            this.preferences?.admin_owner_ids?.includes(ownerId)));
+      Object.assign(
+        preview,
+        effectiveDelivery(definition, this.preferences, canUseServices),
+      );
+    }
+    return preview;
+  }
+
   load(force = false) {
     if (!this.hass) return Promise.resolve();
     if (!force && this.loadPromise) return this.loadPromise;
 
+    // Both paths replace the same list. A new bootstrap owns all later updates.
+    this.refreshGeneration = (this.refreshGeneration || 0) + 1;
+    this.refreshPromise = undefined;
     const hass = this.hass;
     const connection = hass.connection;
     const generation = (this.loadGeneration || 0) + 1;
     this.loadGeneration = generation;
+    const updates = [];
+    this.pendingListUpdates = updates;
     this.loading = true;
     this.loadError = "";
     this.render();
@@ -57,6 +189,7 @@ class ConditionalNotificationsPanel extends BasePanel {
     let promise;
     promise = (async () => {
       try {
+        void this.ensureSubscription();
         const records = await withTimeout(hass.callWS({ type: `${WS}/list` }));
         if (
           this.loadGeneration !== generation ||
@@ -64,12 +197,14 @@ class ConditionalNotificationsPanel extends BasePanel {
         )
           return;
 
-        this.records = records;
+        this.records = updates.reduce(
+          (rows, update) => patchRecords(rows, update).records,
+          records,
+        );
         this.loaded = true;
         this.loading = false;
         this.loadError = "";
         this.render();
-        void this.ensureSubscription();
         void this.loadPanelMetadata?.();
       } catch (error) {
         if (this.loadGeneration !== generation) return;
@@ -77,10 +212,12 @@ class ConditionalNotificationsPanel extends BasePanel {
         this.loading = false;
         this.loadError = errorMessage(error);
         this.render();
-      } finally {
-        if (this.loadPromise === promise) this.loadPromise = undefined;
       }
-    })();
+    })().finally(() => {
+      if (this.pendingListUpdates === updates)
+        this.pendingListUpdates = undefined;
+      if (this.loadPromise === promise) this.loadPromise = undefined;
+    });
 
     this.loadPromise = promise;
     return promise;
@@ -88,35 +225,34 @@ class ConditionalNotificationsPanel extends BasePanel {
 
   refresh(force = false) {
     if (!this.hass) return Promise.resolve();
+    if (this.loadPromise) return force ? this.load(true) : this.loadPromise;
     if (!force && this.refreshPromise) return this.refreshPromise;
 
     const hass = this.hass;
     const connection = hass.connection;
     const generation = (this.refreshGeneration || 0) + 1;
     this.refreshGeneration = generation;
-    const includeHistory = Boolean(this.historyLoaded);
+    const updates = [];
+    this.pendingListUpdates = updates;
 
     let promise;
     promise = (async () => {
       try {
-        const requests = [hass.callWS({ type: `${WS}/list` })];
-        if (includeHistory)
-          requests.push(hass.callWS({ type: `${WS}/history` }));
-        const results = await withTimeout(Promise.all(requests));
+        const records = await withTimeout(hass.callWS({ type: `${WS}/list` }));
         if (
           this.refreshGeneration !== generation ||
           this.hass?.connection !== connection
         )
           return;
 
-        this.records = results[0];
+        this.records = updates.reduce(
+          (rows, update) => patchRecords(rows, update).records,
+          records,
+        );
         void this.loadPanelMetadata?.();
-        if (includeHistory) {
-          this.history = results[1];
-          this.historyLoaded = true;
-          this.historyLoadError = "";
-        }
+        if (this.detailId) void this.loadDetailHistory(this.detailId);
         if (!this.editor) this.render();
+        if (this.historyLoaded) await this.ensureHistoryLoaded(true);
       } catch (error) {
         if (
           this.refreshGeneration === generation &&
@@ -126,19 +262,27 @@ class ConditionalNotificationsPanel extends BasePanel {
             `Couldn't refresh notifications: ${errorMessage(error)}`,
           );
         }
-      } finally {
-        if (this.refreshPromise === promise) this.refreshPromise = undefined;
       }
-    })();
+    })().finally(() => {
+      if (this.pendingListUpdates === updates)
+        this.pendingListUpdates = undefined;
+      if (this.refreshPromise === promise) this.refreshPromise = undefined;
+    });
 
     this.refreshPromise = promise;
     return promise;
   }
 
-  ensureHistoryLoaded(force = false) {
+  ensureHistoryLoaded(force = false, before = null) {
     if (!this.hass) return Promise.resolve();
-    if (!force && this.historyLoaded) return Promise.resolve(this.history);
-    if (this.historyPromise) return this.historyPromise;
+    if (this.historyPromise) {
+      if (force && !before) this.historyDirty = true;
+      return this.historyPromise;
+    }
+    if (!force && this.historyLoaded && !this.historyDirty)
+      return Promise.resolve(this.history);
+    this.historyDirty = false;
+    const request = historyRequest(this, before);
 
     const hass = this.hass;
     const connection = hass.connection;
@@ -151,20 +295,16 @@ class ConditionalNotificationsPanel extends BasePanel {
     let promise;
     promise = (async () => {
       try {
-        const history = await withTimeout(
-          hass.callWS({ type: `${WS}/history` }),
-        );
+        const history = await withTimeout(hass.callWS(request));
         if (
           this.historyGeneration !== generation ||
           this.hass?.connection !== connection
         )
           return this.history;
-        this.history = history;
-        this.historyLoaded = true;
+        applyHistoryPage(this, history, request);
         this.historyLoading = false;
-        this.historyLoadError = "";
         if (!this.editor) this.render();
-        return history;
+        return this.history;
       } catch (error) {
         if (this.historyGeneration === generation) {
           this.historyLoading = false;
@@ -173,31 +313,96 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.showToast(`Couldn't load history: ${this.historyLoadError}`);
         }
         return this.history;
-      } finally {
-        if (this.historyPromise === promise) {
-          this.historyPromise = undefined;
-          if (this.historyGeneration === generation)
-            this.historyLoading = false;
+      }
+    })().finally(() => {
+      if (this.historyPromise === promise) {
+        this.historyPromise = undefined;
+        if (this.historyGeneration === generation) {
+          this.historyLoading = false;
+          if (this.historyDirty) this.scheduleHistoryRefresh();
         }
       }
-    })();
+    });
 
     this.historyPromise = promise;
     return promise;
   }
 
+  async loadDetailHistory(id) {
+    const generation = (this.detailGeneration || 0) + 1;
+    this.detailGeneration = generation;
+    const connection = this.hass.connection;
+    if (this.detailHistoryId !== id) this.detailHistory = [];
+    this.detailHistoryId = id;
+    this.detailHistoryError = "";
+    this.detailHistoryLoading = true;
+    try {
+      const result = await withTimeout(
+        this.hass.callWS({
+          type: `${WS}/history`,
+          notification_id: id,
+          limit: 25,
+        }),
+      );
+      if (
+        this.detailGeneration !== generation ||
+        this.detailId !== id ||
+        this.hass?.connection !== connection
+      )
+        return;
+      this.detailHistory = Array.isArray(result) ? result : result.items;
+    } catch (error) {
+      if (this.detailGeneration === generation && this.detailId === id)
+        this.detailHistoryError = errorMessage(error);
+    } finally {
+      if (this.detailGeneration === generation) {
+        this.detailHistoryLoading = false;
+        if (!this.editor && this.detailId === id) this.render();
+      }
+    }
+  }
+
   scheduleHistoryRefresh() {
-    if (!this.historyLoaded || !this.hass) return;
-    clearTimeout(this.historyRefreshTimer);
+    if (!this.hass) return;
+    if (this.historyLoaded || this.historyLoading) this.historyDirty = true;
+    if (this.historyRefreshTimer || (this.tab !== "history" && !this.detailId))
+      return;
     this.historyRefreshTimer = setTimeout(() => {
       this.historyRefreshTimer = undefined;
-      void this.ensureHistoryLoaded(true);
+      if (this.tab === "history") void this.ensureHistoryLoaded(true);
+      if (this.detailId) void this.loadDetailHistory(this.detailId);
     }, HISTORY_REFRESH_DELAY_MS);
   }
 
+  resetHistory() {
+    clearTimeout(this.historyRefreshTimer);
+    this.historyRefreshTimer = undefined;
+    this.historyGeneration = (this.historyGeneration || 0) + 1;
+    this.detailGeneration = (this.detailGeneration || 0) + 1;
+    this.detailHistory = [];
+    this.detailHistoryId = undefined;
+    this.detailHistoryLoading = false;
+    this.detailHistoryError = "";
+    this.historyPromise = undefined;
+    this.historyLoaded = this.historyLoading = this.historyDirty = false;
+    this.historyLoadError = "";
+    this.historyVisibleCount = PAGE_SIZE;
+    this.historyCursor = this.historyTotal = null;
+    this.history = [];
+  }
+
   applyLivePayload(payload) {
-    if (payload?.event === "reloaded") {
-      void this.refresh(true);
+    if (
+      ["history_cleared", "history_pruned", "reloaded"].includes(payload?.event)
+    ) {
+      this.resetHistory();
+      if (this.tab === "history") void this.ensureHistoryLoaded();
+      if (this.detailId) void this.loadDetailHistory(this.detailId);
+      if (payload.event === "reloaded") {
+        this.metadataPromise = undefined;
+        void this.refresh(true);
+      }
+      if (!this.editor) this.render();
       return;
     }
 
@@ -206,8 +411,23 @@ class ConditionalNotificationsPanel extends BasePanel {
       void this.refresh(true);
       return;
     }
-
+    this.pendingListUpdates?.push(payload);
     this.records = patched.records;
+    if (
+      payload.event === "deleted" &&
+      payload.owner_id === null &&
+      !this.hass?.user?.is_admin
+    ) {
+      // A deleted shared watch's old history is no longer visible to this user.
+      this.resetHistory();
+      if (this.tab === "history") void this.ensureHistoryLoaded();
+    }
+    if (payload.event === "recovered") {
+      this.metadataPromise = undefined;
+      this.quarantined = this.quarantined?.filter(
+        (item) => item.id !== payload.notification_id,
+      );
+    }
     this.scheduleHistoryRefresh();
     if (!this.editor) this.render();
   }
@@ -225,14 +445,20 @@ class ConditionalNotificationsPanel extends BasePanel {
     promise = (async () => {
       try {
         const unsubscribe = await connection.subscribeMessage(
-          (payload) => this.applyLivePayload(payload),
+          (payload) => {
+            if (
+              this.subscriptionGeneration === generation &&
+              this.hass?.connection === connection
+            )
+              this.applyLivePayload(payload);
+          },
           { type: `${WS}/subscribe` },
         );
         if (
           this.subscriptionGeneration !== generation ||
           this.hass?.connection !== connection
         ) {
-          unsubscribe?.();
+          void this.releaseSubscription(unsubscribe);
           return undefined;
         }
         this.unsubscribe = unsubscribe;
@@ -242,11 +468,11 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.showToast(`Live updates unavailable: ${errorMessage(error)}`);
         }
         return undefined;
-      } finally {
-        if (this.subscriptionPromise === promise)
-          this.subscriptionPromise = undefined;
       }
-    })();
+    })().finally(() => {
+      if (this.subscriptionPromise === promise)
+        this.subscriptionPromise = undefined;
+    });
 
     this.subscriptionPromise = promise;
     return promise;
@@ -262,20 +488,6 @@ class ConditionalNotificationsPanel extends BasePanel {
       ?.addEventListener("click", () => {
         void this.ensureHistoryLoaded();
       });
-
-    if (!this._conditionalNotificationsHistoryClickHandler) {
-      this._conditionalNotificationsHistoryClickHandler = (event) => {
-        const target = event.composedPath?.()[0] || event.target;
-        if (target?.closest?.("[data-details],[data-details-card]")) {
-          void this.ensureHistoryLoaded();
-        }
-      };
-      root.addEventListener(
-        "click",
-        this._conditionalNotificationsHistoryClickHandler,
-        { capture: true },
-      );
-    }
   }
 
   render() {
@@ -298,6 +510,43 @@ class ConditionalNotificationsPanel extends BasePanel {
     super.render();
     if (!this.shadowRoot) return;
     const root = this.shadowRoot;
+    if (this.editorSaving && this.editor) this.setEditorSavingState(true);
+    for (const [field, originalValue] of [
+      ["delivery", this.editor?.repairDelivery],
+      ["definition", this.editor?.repairDefinition],
+    ]) {
+      if (!originalValue) continue;
+      const delivery = field === "delivery";
+      const notice = document.createElement("section");
+      notice.className = `${field}-repair`;
+      const title = document.createElement("h3");
+      title.textContent = delivery
+        ? "Check delivery settings"
+        : "Check watch settings";
+      const note = document.createElement("p");
+      note.textContent =
+        "Some saved settings had an invalid format. Compare the original values below with the corrected fields before restoring the notification.";
+      const original = document.createElement("pre");
+      original.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere";
+      original.textContent = originalValue;
+      const label = document.createElement("label");
+      label.className = "check";
+      const review = document.createElement("input");
+      review.id = `review-${field}`;
+      review.type = "checkbox";
+      review.checked = Boolean(this.editor[`${field}Reviewed`]);
+      review.addEventListener("change", () => {
+        this.editor[`${field}Reviewed`] = review.checked;
+      });
+      label.append(
+        review,
+        delivery
+          ? "I reviewed the corrected delivery settings"
+          : "I reviewed the corrected watch settings",
+      );
+      notice.append(title, note, original, label);
+      root.querySelector(".editor-body")?.prepend(notice);
+    }
     const restored = focusSelector && root.querySelector(focusSelector);
     if (restored && !restored.disabled) {
       restored.focus({ preventScroll: true });
@@ -338,7 +587,7 @@ class ConditionalNotificationsPanel extends BasePanel {
 
     const content = root.querySelector(".content");
     if (!content) return;
-    if (this.historyLoading) {
+    if (this.historyLoading && !this.historyLoaded) {
       content.innerHTML =
         '<div class="cards"><div class="skeleton"></div><div class="skeleton"></div></div>';
       return;
@@ -394,42 +643,40 @@ class ConditionalNotificationsPanel extends BasePanel {
   async loadPanelMetadata() {
     const connection = this.hass?.connection;
     if (!connection || this.metadataPromise) return this.metadataPromise;
-    this.metadataPromise = Promise.all([
-      this.hass.callWS({ type: `${WS}/preferences` }),
-      this.hass.callWS({ type: `${WS}/quarantine` }),
-    ])
+    const promise = withTimeout(
+      Promise.all(
+        ["preferences", "quarantine"].map(async (endpoint) =>
+          this.hass.callWS({ type: `${WS}/${endpoint}` }),
+        ),
+      ),
+    )
       .then(([preferences, quarantined]) => {
-        if (this.hass?.connection !== connection) return;
+        if (
+          this.hass?.connection !== connection ||
+          this.metadataPromise !== promise
+        )
+          return;
         this.preferences = preferences;
         this.quarantined = quarantined;
         if (!this.editor) this.render();
+        else this.updatePreview();
       })
-      .catch((error) =>
-        this.showToast(`Couldn't load repair status: ${errorMessage(error)}`),
-      )
+      .catch((error) => {
+        if (this.metadataPromise === promise)
+          this.showToast(
+            `Couldn't load settings and repair status: ${errorMessage(error)}`,
+          );
+      })
       .finally(() => {
-        this.metadataPromise = undefined;
+        if (this.metadataPromise === promise) this.metadataPromise = undefined;
       });
-    return this.metadataPromise;
+    this.metadataPromise = promise;
+    return promise;
   }
 
   disconnectedCallback() {
-    if (this._conditionalNotificationsHistoryClickHandler && this.shadowRoot) {
-      this.shadowRoot.removeEventListener(
-        "click",
-        this._conditionalNotificationsHistoryClickHandler,
-        { capture: true },
-      );
-      this._conditionalNotificationsHistoryClickHandler = undefined;
-    }
-    clearTimeout(this.historyRefreshTimer);
-    this.historyRefreshTimer = undefined;
-    this.historyGeneration = (this.historyGeneration || 0) + 1;
-    this.historyPromise = undefined;
-    this.historyLoaded = false;
-    this.historyLoading = false;
-    this.historyLoadError = "";
-    this.history = [];
+    this.metadataPromise = undefined;
+    this.resetHistory();
     super.disconnectedCallback();
   }
 }

@@ -46,13 +46,13 @@ async def test_userless_llm_context_stays_non_admin_for_lookup() -> None:
 
     result = await tool.async_call(SimpleNamespace(), tool_input, llm_context)
 
-    assert result == {"id": "shared"}
+    assert getattr(result, "data", result) == {"id": "shared"}
     manager.resolve.assert_called_once_with("shared", None, False, entity_hint=None)
 
 
 @pytest.mark.asyncio
 async def test_userless_llm_create_preserves_shared_context_for_satellites() -> None:
-    manager = SimpleNamespace(async_create=AsyncMock(return_value={"id": "record-1"}))
+    manager = Mock(options={}, async_create=AsyncMock(return_value={"id": "record-1"}))
     tool = CreateTool(manager)
     llm_context = SimpleNamespace(context=None)
     definition = {"name": "satellite-created record"}
@@ -60,13 +60,13 @@ async def test_userless_llm_create_preserves_shared_context_for_satellites() -> 
 
     result = await tool.async_call(SimpleNamespace(), tool_input, llm_context)
 
-    assert result == {"id": "record-1"}
+    assert getattr(result, "data", result) == {"id": "record-1"}
     manager.async_create.assert_awaited_once_with(definition, None)
 
 
 @pytest.mark.asyncio
 async def test_authenticated_llm_create_uses_user_as_owner() -> None:
-    manager = SimpleNamespace(async_create=AsyncMock(return_value={"id": "record-1"}))
+    manager = Mock(async_create=AsyncMock(return_value={"id": "record-1"}))
     tool = CreateTool(manager)
     hass = SimpleNamespace(
         auth=SimpleNamespace(async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=False)))
@@ -77,5 +77,5 @@ async def test_authenticated_llm_create_uses_user_as_owner() -> None:
 
     result = await tool.async_call(hass, tool_input, llm_context)
 
-    assert result == {"id": "record-1"}
+    assert getattr(result, "data", result) == {"id": "record-1"}
     manager.async_create.assert_awaited_once_with(definition, "user-1")

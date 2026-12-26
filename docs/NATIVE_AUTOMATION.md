@@ -31,6 +31,8 @@ Static native `for` values, including strings such as `00:05:00`, are normalized
 
 Legacy zone transitions and current-state zone resolution require known location data. Losing location, becoming unavailable, or losing the zone does not prove that an entity left it.
 
+Resolution messages can use the native trigger ID, entity, state, and rendered trigger variables even when the resolution condition is already true. For these current-state checks, `trigger.matched_current_resolution` is true and `trigger.from_state` is `None` because no transition was observed. If a transition happens during delivery, its original context is used while the state remains unchanged. A change during delivery starts a fresh check, including any required duration.
+
 Every runtime owns its subscriptions and proof timers. Cancelling it immediately invalidates callbacks; attachment results arriving after cancellation are unsubscribed immediately. A later build cannot inherit orphaned listeners from an earlier build.
 
 Native observer templates are administrator-only throughout each fragment, including nested groups, condition trees, trigger variables, and durations. Entity registry UUIDs are resolved before entity read permissions are checked. Notification title/message templates for non-admin owners use only trigger/notification data and standard Jinja, without HA globals.

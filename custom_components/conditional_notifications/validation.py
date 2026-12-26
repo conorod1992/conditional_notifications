@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 import voluptuous as vol
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.json import json_bytes
 
 from .const import WEEKDAYS
 from .models import duration_seconds, parse_datetime
@@ -51,7 +52,7 @@ def _finite_number(value: Any, path: str) -> float:
         _error(path, "must be a finite number")
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _error(path, "must be a finite number")
     if not math.isfinite(number):
         _error(path, "must be a finite number")
@@ -107,7 +108,7 @@ def _validate_trigger(
         _error(path, "must be an object")
     result = deepcopy(trigger)
     kind = result.get("type")
-    if kind not in {"state", "numeric_state", "zone", "event", "named"}:
+    if kind not in ("state", "numeric_state", "zone", "event", "named"):
         _error(f"{path}.type", "must be state, numeric_state, zone, event, or named")
     allowed_by_type = {
         "state": {"type", "entity_id", "from", "to", "attribute", "for"},
@@ -147,7 +148,7 @@ def _validate_trigger(
         result["zone_entity_id"] = _entity_id(
             result.get("zone_entity_id"), f"{path}.zone_entity_id", domain="zone"
         )
-        if result.get("event") not in {"enter", "leave"}:
+        if result.get("event") not in ("enter", "leave"):
             _error(f"{path}.event", "must be enter or leave")
     elif kind == "event":
         event_type = _bounded_string(result.get("event_type"), f"{path}.event_type", "event type")
@@ -172,7 +173,7 @@ def _validate_condition(condition: dict[str, Any], path: str) -> dict[str, Any]:
         _error(path, "must be an object")
     result = deepcopy(condition)
     kind = result.get("type")
-    if kind not in {"state", "numeric_state", "zone", "time"}:
+    if kind not in ("state", "numeric_state", "zone", "time"):
         _error(f"{path}.type", "must be state, numeric_state, zone, or time")
     allowed_by_type = {
         "state": {"type", "entity_id", "state", "attribute", "negate"},
@@ -228,7 +229,10 @@ def _companion_uri(value: Any, path: str) -> str:
         _error(path, "must be between 1 and 500 characters")
     if uri.startswith("/") and not uri.startswith("//"):
         return uri
-    parsed = urlparse(uri)
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        _error(path, "must be a valid URL")
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         _error(path, "must be a Home Assistant path or an http/https URL")
     return uri
@@ -345,7 +349,7 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
             _validate_trigger(item, f"triggers.{index}") for index, item in enumerate(triggers)
         ]
     match = result.get("match", "any")
-    if match not in {"any", "all_within"}:
+    if match not in ("any", "all_within"):
         _error("match", "must be any or all_within")
     result["match"] = match
     if match == "all_within":
@@ -370,15 +374,18 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
             for index, item in enumerate(result["conditions"])
         ]
     policy = result.get("repeat_policy", "once")
-    if policy not in {"once", "every", "limited"}:
+    if policy not in ("once", "every", "limited"):
         _error("repeat_policy", "must be once, every, or limited")
     result["repeat_policy"] = policy
     if policy == "limited":
-        if isinstance(result.get("max_notifications"), bool):
+        maximum_count = result.get("max_notifications")
+        if isinstance(maximum_count, bool) or (
+            isinstance(maximum_count, float) and not maximum_count.is_integer()
+        ):
             _error("max_notifications", "must be a positive integer")
         try:
             result["max_notifications"] = int(result.get("max_notifications", 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             _error("max_notifications", "must be a positive integer")
         if result["max_notifications"] < 1 or result["max_notifications"] > 10000:
             _error("max_notifications", "must be between 1 and 10000")
@@ -482,7 +489,9 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
     if "notify_services" in delivery and not isinstance(delivery["notify_services"], list):
         _error("delivery.notify_services", "must be a list")
     for service in delivery.get("notify_services", []):
-        if not isinstance(service, str) or ("." in service and not service.startswith("notify.")):
+        if not isinstance(service, str) or (
+            "." in service and not service.lower().startswith("notify.")
+        ):
             _error("delivery.notify_services", "may contain only notify service names")
     if "notify_entities" in delivery and not isinstance(delivery["notify_entities"], list):
         _error("delivery.notify_entities", "must be a list")
@@ -513,4 +522,42 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
         ]
     if "companion" in delivery:
         delivery["companion"] = _validate_companion(delivery["companion"])
+    validate_storage(result)
     return result
+
+
+def notify_service_id(name: str) -> str:
+    """Match HA's case-insensitive service registry for bare and qualified names."""
+    name = name.lower()
+    return name if "." in name else f"notify.{name}"
+
+
+def validate_service_targets(
+    definition: dict[str, Any], previous: dict[str, Any] | None = None
+) -> None:
+    """Validate newly selected services without disabling older mixed-channel watches."""
+    delivery = definition["delivery"]
+    if delivery.get("use_defaults", True):
+        return
+    targets = delivery.get("notify_services", [])
+    old = (previous or {}).get("delivery", {})
+    if not old.get("use_defaults", True) and targets == old.get("notify_services"):
+        return
+    for name in targets:
+        try:
+            service = cv.service(notify_service_id(name))
+        except vol.Invalid:
+            service = ""
+        if not service or service != service.strip():
+            _error(
+                "delivery.notify_services",
+                "use a notify service name such as notify.mobile_app_phone",
+            )
+
+
+def validate_storage(result: dict[str, Any]) -> None:
+    """Verify the actual payload using the same JSON encoding constraints as HA."""
+    try:
+        json_bytes(result)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise DefinitionError("definition", "must be JSON serializable") from err

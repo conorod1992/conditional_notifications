@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -12,9 +11,10 @@ from homeassistant.exceptions import ConditionError
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
-from .conditions import is_unknown_state, numeric_matches, state_value, zone_matches
+from .conditions import is_unknown_state, numeric_matches, numeric_value, state_value, zone_matches
 from .const import DOMAIN
 from .security import NAMED_TRIGGER_ADMIN_SCOPE
+from .snapshots import runtime_snapshot
 
 
 def _subset(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
@@ -34,6 +34,8 @@ def _friendly(state: State | None, entity_id: str) -> str:
 
 
 def _state_match(definition: dict[str, Any], old: State | None, new: State | None) -> bool:
+    if new is not None and is_unknown_state(new.state):
+        return False
     old_value = state_value(old, definition.get("attribute"))
     new_value = state_value(new, definition.get("attribute"))
     if old_value == new_value:
@@ -58,17 +60,8 @@ def _state_still_matches(definition: dict[str, Any], state: State | None) -> boo
 def _numeric_match(
     definition: dict[str, Any], old: State | None, new: State | None
 ) -> tuple[bool, float | None, float | None]:
-    def number(state: State | None) -> float | None:
-        raw = state_value(state, definition.get("attribute"))
-        if raw is None or is_unknown_state(raw):
-            return None
-        try:
-            number = float(raw)
-        except (TypeError, ValueError):
-            return None
-        return number if math.isfinite(number) else None
-
-    previous, current = number(old), number(new)
+    attribute = definition.get("attribute")
+    previous, current = numeric_value(old, attribute), numeric_value(new, attribute)
     return (
         old is not None
         and numeric_matches(current, definition)
@@ -98,8 +91,12 @@ class RuntimeSubscriptions:
         self.notification_id = notification_id
         self.revision = revision
         self.native_condition_checkers: dict[int, Any] = {}
+        self.native_variables: dict[int, Any] = {}
+        self.resolution_enabled = True
         self._unsubscribers: list[Callable[[], None]] = []
         self._duration: dict[int, Callable[[], None]] = {}
+        self._guards: dict[int, Callable[[], None]] = {}
+        self.ready = False
         self.cancelled = False
 
     def add(self, unsubscribe: Callable[[], None]) -> None:
@@ -113,6 +110,9 @@ class RuntimeSubscriptions:
         for unsubscribe in self._duration.values():
             unsubscribe()
         self._duration.clear()
+        for unsubscribe in self._guards.values():
+            unsubscribe()
+        self._guards.clear()
         for unsubscribe in self._unsubscribers:
             unsubscribe()
         self._unsubscribers.clear()
@@ -128,11 +128,16 @@ class RuntimeSubscriptions:
 
         @callback
         def finished(_: datetime) -> None:
+            # A callback already queued when the proof was cancelled must
+            # never consume a newer proof for the same trigger.
+            if self._duration.get(index) is not unsubscribe:
+                return
             self._duration.pop(index, None)
             if not self.cancelled:
                 action()
 
-        self._duration[index] = async_call_later(self.hass, seconds, finished)
+        unsubscribe = async_call_later(self.hass, seconds, finished)
+        self._duration[index] = unsubscribe
 
     def guard_duration(
         self, index: int, entity_id: str, matches: Callable[[State | None], bool]
@@ -144,7 +149,11 @@ class RuntimeSubscriptions:
             if not matches(event.data.get("new_state")):
                 self.cancel_duration(index)
 
-        self.add(async_track_state_change_event(self.hass, [entity_id], changed))
+        if self.cancelled:
+            return
+        if previous := self._guards.pop(index, None):
+            previous()
+        self._guards[index] = async_track_state_change_event(self.hass, [entity_id], changed)
 
 
 def _named_event_authorized(runtime: RuntimeSubscriptions, event: Event) -> bool:
@@ -172,6 +181,7 @@ def attach_trigger(
     kind = definition["type"]
 
     def dispatch(context: dict[str, Any]) -> None:
+        context = runtime_snapshot(context)
         context["trigger_index"] = index
         context["type"] = kind
         context["timestamp"] = dt_util.now().isoformat()
@@ -238,12 +248,7 @@ def attach_trigger(
                 if kind == "state":
                     still_matching = _state_still_matches(definition, new)
                 elif kind == "numeric_state":
-                    try:
-                        value = float(state_value(new, definition.get("attribute")))
-                    except (TypeError, ValueError):
-                        value = None
-                    if value is not None and not math.isfinite(value):
-                        value = None
+                    value = numeric_value(new, definition.get("attribute"))
                     still_matching = numeric_matches(value, definition)
                 if not still_matching:
                     runtime.cancel_duration(index)
@@ -259,12 +264,7 @@ def attach_trigger(
                 if kind == "state":
                     still_matches = _state_still_matches(definition, current)
                 elif kind == "numeric_state":
-                    try:
-                        value = float(state_value(current, definition.get("attribute")))
-                    except (TypeError, ValueError):
-                        value = None
-                    if value is not None and not math.isfinite(value):
-                        value = None
+                    value = numeric_value(current, definition.get("attribute"))
                     still_matches = numeric_matches(value, definition)
                 if still_matches:
                     dispatch(context)
@@ -281,14 +281,26 @@ def attach_trigger(
         if kind == "event":
             if not _subset(definition.get("event_data", {}), event.data):
                 return
-            dispatch({"event_type": event.event_type, "event_data": dict(event.data)})
+            dispatch(
+                {
+                    "event_type": event.event_type,
+                    "event_data": dict(event.data),
+                    "friendly_name": event.event_type,
+                }
+            )
         elif event.data.get("trigger_id") == definition["trigger_id"]:
             if not _named_event_authorized(runtime, event):
                 return
             public_data = {
                 key: value for key, value in event.data.items() if key != NAMED_TRIGGER_ADMIN_SCOPE
             }
-            dispatch({"trigger_id": definition["trigger_id"], "event_data": public_data})
+            dispatch(
+                {
+                    "trigger_id": definition["trigger_id"],
+                    "event_data": public_data,
+                    "friendly_name": definition["trigger_id"],
+                }
+            )
 
     runtime.add(hass.bus.async_listen(event_type, event_received))
 

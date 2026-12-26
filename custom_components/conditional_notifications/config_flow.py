@@ -103,6 +103,9 @@ class ConditionalNotificationsOptionsFlow(config_entries.OptionsFlow):
                 vol.Required(
                     "retain_content", default=options["retain_content"]
                 ): BooleanSelector(),
+                vol.Required(
+                    "allow_userless_llm", default=options["allow_userless_llm"]
+                ): BooleanSelector(),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

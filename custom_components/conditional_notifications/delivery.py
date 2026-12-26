@@ -11,15 +11,19 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers.template import Template, TemplateError
 from homeassistant.util import dt as dt_util
 from jinja2 import StrictUndefined
-from jinja2 import TemplateError as JinjaTemplateError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from .const import DOMAIN
 from .models import NotificationRecord, parse_datetime
+from .validation import notify_service_id
 
 DELIVERY_TIMEOUT_SECONDS = 30
 _RESTRICTED_TEMPLATES = ImmutableSandboxedEnvironment(undefined=StrictUndefined)
 _RESTRICTED_TEMPLATES.globals.update(now=dt_util.now, utcnow=dt_util.utcnow)
+
+
+class DeliveryInterrupted(asyncio.CancelledError):
+    """Cancellation after provider dispatch, when side effects are possible."""
 
 
 async def async_render(
@@ -38,7 +42,9 @@ async def async_render(
             # No HA globals, state functions, registries, or service access.
             try:
                 return _RESTRICTED_TEMPLATES.from_string(source).render(variables)
-            except JinjaTemplateError as err:
+            except Exception as err:
+                # Jinja propagates Python errors such as ZeroDivisionError and
+                # OverflowError directly. Use HA's normal rendering boundary.
                 raise TemplateError(err) from err
     return str(Template(source, hass).async_render(variables, parse_result=False))
 
@@ -56,6 +62,14 @@ def merge_delivery(defaults: dict[str, Any], override: dict[str, Any]) -> dict[s
         }
     if companion := override.get("companion"):
         delivery["companion"] = deepcopy(companion)
+    for key in ("notify_entities", "assist_satellites"):
+        if key in delivery:
+            delivery[key] = list(dict.fromkeys(delivery[key]))
+    if "notify_services" in delivery:
+        # HA accepts both mobile_app_phone and notify.mobile_app_phone.
+        delivery["notify_services"] = list(
+            dict.fromkeys(notify_service_id(name) for name in delivery["notify_services"])
+        )
     return delivery
 
 
@@ -103,12 +117,14 @@ async def _async_service_call(
 
 async def _delivery_identity(
     hass: HomeAssistant, record: NotificationRecord
-) -> tuple[Context | None, bool]:
+) -> tuple[Context | None, bool] | None:
     owner_id = getattr(record, "owner_id", None)
     if owner_id is None:
         return None, True
     user = await hass.auth.async_get_user(owner_id)
-    return Context(user_id=owner_id), bool(user and user.is_admin)
+    if user is None or not getattr(user, "is_active", True):
+        return None
+    return Context(user_id=owner_id), bool(user.is_admin)
 
 
 def _error_text(err: Exception) -> str:
@@ -128,9 +144,18 @@ async def async_deliver(
 ) -> list[dict[str, Any]]:
     """Deliver independently and concurrently across configured channels."""
     delivery = merge_delivery(defaults, record.definition.get("delivery", {}))
-    context, owner_is_admin = await _delivery_identity(hass, record)
-    entity_payload = {"title": title, "message": message}
-    service_payload = _notify_payload(title, message, delivery)
+    identity = await _delivery_identity(hass, record)
+    if identity is None:
+        return [
+            {
+                "channel": "owner",
+                "success": False,
+                "error": "Notification owner is no longer active",
+            }
+        ]
+    context, owner_is_admin = identity
+    # HA adds the target to the service event payload, and providers can
+    # change nested Companion data. Give every call its own payload.
     results: list[dict[str, Any]] = []
     notification_id = f"{DOMAIN}_{record.id}"
     if test:
@@ -156,7 +181,7 @@ async def async_deliver(
                 hass,
                 "notify",
                 "send_message",
-                entity_payload,
+                {"title": title, "message": message},
                 target={"entity_id": entity_id},
                 context=context,
             )
@@ -193,7 +218,7 @@ async def async_deliver(
                 hass,
                 "notify",
                 service_name,
-                service_payload,
+                _notify_payload(title, message, delivery),
                 context=context,
             )
             return {"channel": f"notify.{service_name}", "success": True}
@@ -209,7 +234,11 @@ async def async_deliver(
         *(deliver_notify_service(service) for service in delivery.get("notify_services", [])),
     ]
     if tasks:
-        results.extend(await asyncio.gather(*tasks))
+        try:
+            results.extend(await asyncio.gather(*tasks))
+        except asyncio.CancelledError as err:
+            # A sibling channel may already have accepted the notification.
+            raise DeliveryInterrupted from err
 
     if not results:
         results.append(

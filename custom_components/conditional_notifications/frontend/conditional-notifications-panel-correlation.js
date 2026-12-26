@@ -58,6 +58,20 @@ class ConditionalNotificationsPanel extends BasePanel {
     );
   }
 
+  static serviceTargets(delivery) {
+    const names = new Set();
+    let invalid = false;
+    for (const raw of delivery.notify_services || []) {
+      const name = typeof raw === "string" ? raw.toLowerCase() : "";
+      if (!/^(?:notify\.)?[a-z0-9]+(?:_[a-z0-9]+)*$/.test(name)) {
+        invalid = true;
+        continue;
+      }
+      names.add(name.includes(".") ? name : `notify.${name}`);
+    }
+    return { names, invalid };
+  }
+
   preview(definition) {
     const preview = super.preview(definition);
     if (definition.match === "all_within") {
@@ -76,9 +90,9 @@ class ConditionalNotificationsPanel extends BasePanel {
       const satelliteCount = (
         definition.delivery.assist_satellites || []
       ).filter(Boolean).length;
-      const legacyCount = (definition.delivery.notify_services || []).filter(
-        Boolean,
-      ).length;
+      const legacyCount = ConditionalNotificationsPanel.serviceTargets(
+        definition.delivery,
+      ).names.size;
       if (notifyCount)
         parts.push(
           `${notifyCount} notify target${notifyCount === 1 ? "" : "s"}`,
@@ -121,6 +135,18 @@ class ConditionalNotificationsPanel extends BasePanel {
         )
       ) {
         delete errors.delivery;
+      }
+      const old = this.editor?.original?.definition?.delivery;
+      if (
+        ConditionalNotificationsPanel.serviceTargets(definition.delivery)
+          .invalid &&
+        (this.editor?.recovering ||
+          old?.use_defaults !== false ||
+          JSON.stringify(old.notify_services) !==
+            JSON.stringify(definition.delivery.notify_services))
+      ) {
+        errors.delivery =
+          "Enter a valid service name such as notify.mobile_app_phone.";
       }
     }
     const options = definition.delivery?.companion;
@@ -212,7 +238,7 @@ class ConditionalNotificationsPanel extends BasePanel {
     ${
       correlated
         ? `<label>Correlation window (seconds)
-      <input type="number" min="1" max="86400" data-path="match_window" value="${definition.match_window || 60}">
+      <input type="number" min="1" max="86400" data-path="match_window" value="${escLocal(definition.match_window || 60)}">
       <small>Every configured trigger must occur within this window.</small>
     </label>`
         : ""
@@ -285,11 +311,11 @@ class ConditionalNotificationsPanel extends BasePanel {
         )
         .join(
           "",
-        )}</div>${d.repeat_policy === "limited" ? `<label>Maximum notifications<input type="number" min="1" data-path="max_notifications" value="${d.max_notifications ?? ""}"></label>` : ""}</section>
+        )}</div>${d.repeat_policy === "limited" ? `<label>Maximum notifications<input type="number" min="1" data-path="max_notifications" value="${escLocal(d.max_notifications ?? "")}"></label>` : ""}</section>
 
       <details class="more-options"><summary>More options</summary><div class="advanced">
         <div class="advanced-group" data-option-key="schedule"><h4>Schedule & expiry</h4><p class="section-help">Leave these blank for a notification that starts now and has no deadline.</p><div class="grid"><label>Available from<input type="datetime-local" data-path="available_from" value="${this.dateTimeValue(d.available_from)}"></label><label>Expires at<input type="datetime-local" data-path="expires_at" value="${this.dateTimeValue(d.expires_at)}"></label></div><label class="check"><input type="checkbox" data-path="notify_on_expiry" ${d.notify_on_expiry ? "checked" : ""}> Notify me if nothing qualifies before expiry</label>${d.notify_on_expiry ? `<div class="grid"><label>Expiry title<input data-path="expiry_title" value="${escLocal(d.expiry_title || `Expired: ${d.name}`)}"></label><label>Expiry message<input data-path="expiry_message" value="${escLocal(d.expiry_message || "No qualifying event occurred.")}"></label></div>` : ""}</div>
-        <div class="advanced-group" data-option-key="timing"><h4>Timing protection</h4><div class="grid"><label>Cooldown (seconds)<input type="number" min="0" data-path="cooldown" value="${d.cooldown || ""}"><small>Minimum time after a notification before another is allowed.</small></label><label>Debounce (seconds)<input type="number" min="0" data-path="debounce" value="${d.debounce || ""}"><small>Ignore rapid repeated changes within this period.</small></label></div><label class="check"><input type="checkbox" data-path="match_current_state" ${d.match_current_state ? "checked" : ""}> Match the current state immediately when first created</label></div>
+        <div class="advanced-group" data-option-key="timing"><h4>Timing protection</h4><div class="grid"><label>Cooldown (seconds)<input type="number" min="0" data-path="cooldown" value="${escLocal(d.cooldown || "")}"><small>Minimum time after a notification before another is allowed.</small></label><label>Debounce (seconds)<input type="number" min="0" data-path="debounce" value="${escLocal(d.debounce || "")}"><small>Ignore rapid repeated changes within this period.</small></label></div><label class="check"><input type="checkbox" data-path="match_current_state" ${d.match_current_state ? "checked" : ""}> Match the current state immediately when first created</label></div>
         <div class="advanced-group" data-option-key="recurring"><h4>Recurring hours</h4><label class="check"><input type="checkbox" id="recurring-toggle" ${d.active_window ? "checked" : ""}> Limit to a recurring local-time window</label>${d.active_window ? `<div class="grid"><label>Window starts<input type="time" data-path="active_window.start" value="${escLocal(d.active_window.start)}"></label><label>Window ends<input type="time" data-path="active_window.end" value="${escLocal(d.active_window.end)}"></label></div><label>Active weekdays<input id="weekdays" value="${escLocal(d.active_window.weekdays.join(", "))}"><small>Comma-separated weekdays. Overnight hours after midnight belong to the start day.</small></label>` : ""}</div>
         <div class="advanced-group" data-option-key="resolution"><h4>Resolution</h4><label class="check"><input type="checkbox" id="resolve-toggle" ${d.resolve_when ? "checked" : ""}> Auto-resolve when a state clears</label>${d.resolve_when ? `<div class="grid"><label>Resolution entity<ha-entity-picker data-path="resolve_when.entity_id" data-value="${escLocal(d.resolve_when.entity_id || "")}"></ha-entity-picker></label><label>Resolution state<input data-path="resolve_when.to" value="${escLocal(d.resolve_when.to || "off")}"></label></div><label class="check"><input type="checkbox" data-path="clear_on_resolve" ${d.clear_on_resolve !== false ? "checked" : ""}> Clear the tagged persistent notification when resolved</label>` : ""}</div>
         <div class="advanced-group" data-option-key="correlation"><h4>Multiple triggers</h4>${this.renderCorrelationOptions(d)}</div>

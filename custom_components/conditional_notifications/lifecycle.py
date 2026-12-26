@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -11,10 +12,10 @@ from homeassistant.util import dt as dt_util
 from .conditions import is_unknown_state, state_value
 from .delivery import async_clear
 from .manager import NotificationManager
-from .models import NotificationRecord, duration_seconds, parse_datetime, utc_iso
+from .models import NotificationRecord, duration_seconds, parse_datetime
 from .security import async_validate_observation_access
 from .triggers import RuntimeSubscriptions
-from .validation import DefinitionError, validate_definition
+from .validation import DefinitionError
 
 
 class LifecycleNotificationManager(NotificationManager):
@@ -124,30 +125,12 @@ class LifecycleNotificationManager(NotificationManager):
             return
         await super()._async_trigger(record_id, revision, combined)
 
-    async def async_create(
+    async def _async_validate_definition_for_owner(
         self, definition: dict[str, Any], owner_id: str | None
     ) -> dict[str, Any]:
-        """Validate owner observation permissions before persisting a new record."""
-        normalized = validate_definition(definition)
+        normalized = await super()._async_validate_definition_for_owner(definition, owner_id)
         await async_validate_observation_access(self.hass, normalized, owner_id)
-        return await super().async_create(definition, owner_id)
-
-    async def async_update(
-        self,
-        record: NotificationRecord,
-        changes: dict[str, Any],
-        *,
-        expected_revision: int | None = None,
-    ) -> dict[str, Any]:
-        """Reject observation-scope expansion before mutating durable state."""
-        self._require_current_record(record)
-        self._require_expected_revision(record, expected_revision)
-        merged = deepcopy(record.definition)
-        merged.update(changes)
-        merged["name"] = changes.get("name", record.name)
-        normalized = validate_definition(merged)
-        await async_validate_observation_access(self.hass, normalized, record.owner_id)
-        return await super().async_update(record, changes, expected_revision=expected_revision)
+        return normalized
 
     async def async_rebuild(
         self,
@@ -217,26 +200,21 @@ class LifecycleNotificationManager(NotificationManager):
                     "is in the past; edit the expiry before re-arming",
                 )
 
-            record.revision += 1
-            self._reset_runtime_state(record)
-            record.enabled = True
-            record.paused = False
-            record.status = "watching"
-            record.updated_at = utc_iso()
+            candidate = replace(record, enabled=True, paused=False, status="watching")
+            self._reset_runtime_state(candidate)
+            runtime = await self._async_replace_record(record, candidate)
             self._add_history(
                 record,
                 "rearmed",
                 "Conditional notification re-armed; runtime progress reset",
             )
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
 
-        self._clear_correlation(record.id)
         # A previous active occurrence may have created a tagged persistent
         # notification. Re-arming explicitly abandons that occurrence.
         async_clear(self.hass, record.id)
-        await self.async_rebuild(record)
-        self._event("rearmed", record)
-        return record.public_dict(dt_util.now())
+        await self._async_finish_change(record, runtime)
+        return self._change_result("rearmed", record, cancelled)
 
     async def _async_resolve_if_current(self, record: NotificationRecord) -> None:
         """Resolve current matches, respecting an optional stability duration."""
@@ -244,7 +222,7 @@ class LifecycleNotificationManager(NotificationManager):
         if context is None:
             return
 
-        definition = self._resolution_duration_definition(record)
+        definition = self._resolution_projection(record)
         if definition is None:
             return
         seconds = duration_seconds(definition.get("for"))
@@ -275,9 +253,6 @@ class LifecycleNotificationManager(NotificationManager):
         # resolution condition was already true, begin proving the duration
         # from now rather than assuming time before this point was continuous.
         runtime.schedule_duration(resolution_index, seconds, duration_done)
-
-    def _resolution_duration_definition(self, record: NotificationRecord) -> dict[str, Any] | None:
-        return record.definition.get("resolve_when", {})
 
     async def _async_resolve_after_duration(self, record_id: str, revision: int) -> None:
         """Resolve only if the condition still matches after the full duration."""

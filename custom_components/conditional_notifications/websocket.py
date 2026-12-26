@@ -13,7 +13,7 @@ from homeassistant.helpers import config_validation as cv
 from .manager import AmbiguousReference, DefinitionError, NotFound, RevisionConflict
 from .models import NotificationRecord
 from .native_manager import LifecycleNotificationManager
-from .security import require_mutation_access
+from .security import can_mutate_record, require_mutation_access
 
 WS_TYPE = "conditional_notifications"
 
@@ -52,6 +52,18 @@ def _require_mutation(
     require_mutation_access(record, connection.user.id, connection.user.is_admin)
 
 
+def _panel_record(
+    record: NotificationRecord,
+    connection: websocket_api.ActiveConnection,
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Keep the caller's available controls in sync with server authorization."""
+    return {
+        **(snapshot if snapshot is not None else record.public_dict()),
+        "can_manage": can_mutate_record(record, connection.user.id, connection.user.is_admin),
+    }
+
+
 @websocket_api.websocket_command(
     {vol.Required("type"): f"{WS_TYPE}/list", vol.Optional("query"): cv.string}
 )
@@ -59,9 +71,11 @@ def _require_mutation(
 async def ws_list(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
+    manager = _manager(hass)
+    rows = manager.list_records(connection.user.id, connection.user.is_admin, msg.get("query"))
     connection.send_result(
         msg["id"],
-        _manager(hass).list_records(connection.user.id, connection.user.is_admin, msg.get("query")),
+        [_panel_record(manager.store.records[row["id"]], connection, row) for row in rows],
     )
 
 
@@ -74,7 +88,8 @@ async def ws_get(
 ) -> None:
     try:
         connection.send_result(
-            msg["id"], _resolve(_manager(hass), connection, msg["notification_id"]).public_dict()
+            msg["id"],
+            _panel_record(_resolve(_manager(hass), connection, msg["notification_id"]), connection),
         )
     except Exception as err:
         _send_error(connection, msg["id"], err)
@@ -177,7 +192,13 @@ async def ws_action(
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): f"{WS_TYPE}/history", vol.Optional("notification_id"): cv.string}
+    {
+        vol.Required("type"): f"{WS_TYPE}/history",
+        vol.Optional("notification_id"): cv.string,
+        vol.Optional("limit"): vol.All(vol.Coerce(int), vol.Range(min=1, max=200)),
+        vol.Exclusive("before", "cursor"): vol.All(cv.string, vol.Length(min=1, max=128)),
+        vol.Exclusive("since", "cursor"): vol.All(cv.string, vol.Length(min=1, max=128)),
+    }
 )
 @websocket_api.async_response
 async def ws_history(
@@ -194,17 +215,28 @@ async def ws_history(
         except Exception as err:
             _send_error(connection, msg["id"], err)
             return
-    history = manager.history_for_user(
-        connection.user.id, connection.user.is_admin, notification_id
-    )
-    if notification_id and not history:
+    if notification_id:
         current = manager.store.records.get(notification_id)
         if current is not None and not manager.can_access(
             current, connection.user.id, connection.user.is_admin
         ):
             _send_error(connection, msg["id"], NotFound("Notification history was not found"))
             return
-    connection.send_result(msg["id"], history)
+    if "limit" in msg or "before" in msg or "since" in msg:
+        page = manager.history_page_for_user(
+            connection.user.id,
+            connection.user.is_admin,
+            notification_id,
+            limit=msg.get("limit", 200),
+            before=msg.get("before"),
+            since=msg.get("since"),
+        )
+        connection.send_result(msg["id"], page)
+        return
+    connection.send_result(
+        msg["id"],
+        manager.history_for_user(connection.user.id, connection.user.is_admin, notification_id),
+    )
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{WS_TYPE}/preferences"})
@@ -212,9 +244,22 @@ async def ws_history(
 async def ws_preferences(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    connection.send_result(
-        msg["id"], {**_manager(hass).options, "time_zone": hass.config.time_zone}
-    )
+    manager = _manager(hass)
+    preferences = {**manager.options, "time_zone": hass.config.time_zone}
+    if connection.user.is_admin:
+        # An admin can edit another user's watch. Delivery still runs as its owner.
+        owners = {record.owner_id for record in manager.store.records.values()}
+        owners.update(
+            item["owner_id"]
+            for item in manager.store.invalid_records
+            if isinstance(item.get("owner_id"), str)
+        )
+        preferences["admin_owner_ids"] = [
+            user.id
+            for user in await hass.auth.async_get_users()
+            if user.id in owners and user.is_admin and user.is_active
+        ]
+    connection.send_result(msg["id"], preferences)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{WS_TYPE}/quarantine"})
@@ -275,6 +320,11 @@ async def ws_subscribe(
             )
             or (record is None and payload.get("owner_id") in {None, connection.user.id})
         ):
+            if record is not None and payload.get("record") is not None:
+                payload = {
+                    **payload,
+                    "record": _panel_record(record, connection, payload["record"]),
+                }
             connection.send_event(msg["id"], payload)
 
     subscribers.add(forward)

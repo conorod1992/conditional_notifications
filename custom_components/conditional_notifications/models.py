@@ -65,10 +65,15 @@ def parse_duration(value: Any) -> timedelta:
 
 def duration_seconds(value: Any) -> float:
     """Return validated non-negative duration seconds."""
-    seconds = parse_duration(value).total_seconds()
-    if seconds < 0:
+    try:
+        interval = parse_duration(value)
+    except OverflowError as err:
+        raise ValueError("duration exceeds the supported time range") from err
+    if interval.days < 0:
         raise ValueError("duration cannot be negative")
-    return seconds
+    if interval > datetime.max - datetime.min:
+        raise ValueError("duration exceeds the supported time range")
+    return interval.total_seconds()
 
 
 def in_recurring_window(now: datetime, window: dict[str, Any] | None) -> bool:
@@ -101,6 +106,18 @@ class HistoryItem:
     summary: str
     details: dict[str, Any] = field(default_factory=dict)
     owner_id: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Snapshot the immutable event fields for storage or the panel."""
+        return {
+            "id": self.id,
+            "notification_id": self.notification_id,
+            "timestamp": self.timestamp,
+            "event": self.event,
+            "summary": self.summary,
+            "details": self.details,
+            "owner_id": self.owner_id,
+        }
 
     @classmethod
     def create(
@@ -138,6 +155,7 @@ class NotificationRecord:
     last_ignored_reason: str | None = None
     last_delivery: list[dict[str, Any]] = field(default_factory=list)
     active_occurrence: bool = False
+    handled_expiry: str | None = None
 
     @classmethod
     def create(cls, definition: dict[str, Any], owner_id: str | None) -> NotificationRecord:
@@ -156,6 +174,14 @@ class NotificationRecord:
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def storage_snapshot(self) -> dict[str, Any]:
+        """Freeze scalar progress without deep-copying every unchanged definition.
+
+        The manager replaces definitions, trigger snapshots and delivery results
+        as units. External readers still receive a detached copy via as_dict.
+        """
+        return {key: getattr(self, key) for key in self.__dataclass_fields__}
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NotificationRecord:
         """Restore one record only when its persisted envelope is structurally safe."""
@@ -167,7 +193,7 @@ class NotificationRecord:
 
         for key in ("id", "name", "created_at", "updated_at"):
             value = values.get(key)
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"record {key} must be a non-empty string")
 
         for key in ("created_at", "updated_at"):
@@ -188,7 +214,10 @@ class NotificationRecord:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"record {key} must be a string or null")
 
-        for key in ("last_accepted_at", "last_trigger_at"):
+        # Older stores only recorded the terminal status.
+        if values.get("status") == "expired" and "handled_expiry" not in values:
+            values["handled_expiry"] = definition.get("expires_at")
+        for key in ("last_accepted_at", "last_trigger_at", "handled_expiry"):
             value = values.get(key)
             if value is not None:
                 if not isinstance(value, str):
@@ -223,6 +252,11 @@ class NotificationRecord:
 
         return cls(**values)
 
+    def expiry_handled(self) -> bool:
+        return bool(self.handled_expiry) and parse_datetime(self.handled_expiry) == parse_datetime(
+            self.definition.get("expires_at")
+        )
+
     def is_temporally_active(self, now: datetime) -> bool:
         available = parse_datetime(self.definition.get("available_from"))
         expires = parse_datetime(self.definition.get("expires_at"))
@@ -247,6 +281,10 @@ class NotificationRecord:
         if cooldown and self.last_accepted_at:
             accepted_at = parse_datetime(self.last_accepted_at)
             assert accepted_at is not None
-            next_eligible = (accepted_at + timedelta(seconds=cooldown)).isoformat()
+            try:
+                next_eligible = (accepted_at + timedelta(seconds=cooldown)).isoformat()
+            except OverflowError:
+                # Even a valid persisted timestamp can be near datetime.max.
+                next_eligible = None
         result["next_eligible_at"] = next_eligible
         return result

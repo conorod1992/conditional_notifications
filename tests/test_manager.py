@@ -46,6 +46,14 @@ class FakeStore:
 
 
 class FakeBus:
+    def __init__(self):
+        self.listeners = []
+
+    def async_listen(self, event_type, callback, **kwargs):
+        listener = (event_type, callback)
+        self.listeners.append(listener)
+        return lambda: self.listeners.remove(listener)
+
     def async_fire(self, *args, **kwargs):
         pass
 
@@ -65,6 +73,10 @@ class FakeState:
 
 
 class FakeHass:
+    @property
+    def loop(self):
+        return asyncio.get_running_loop()
+
     def __init__(self):
         self.bus = FakeBus()
         self.states = FakeStates()

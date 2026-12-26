@@ -6,6 +6,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
@@ -89,13 +90,17 @@ def async_register_services(hass: HomeAssistant, manager: LifecycleNotificationM
     async def clear_history(call: ServiceCall) -> dict[str, Any]:
         user_id, is_admin = await _identity(hass, call)
         notification_id = call.data.get("notification_id")
-        if notification_id:
+        if notification_id is not None:
+            if not notification_id.strip():
+                raise ServiceValidationError("notification_id cannot be blank")
             record = manager.resolve(notification_id, user_id, is_admin)
             require_mutation_access(record, user_id, is_admin)
             notification_id = record.id
         elif not is_admin:
             raise vol.Invalid("Only administrators may clear all history")
-        return await manager.async_clear_history(notification_id)
+        return await manager.async_clear_history(
+            notification_id, clear_snapshots=call.data.get("clear_snapshots", False)
+        )
 
     hass.services.async_register(
         DOMAIN,
@@ -158,7 +163,12 @@ def async_register_services(hass: HomeAssistant, manager: LifecycleNotificationM
         DOMAIN,
         "clear_history",
         clear_history,
-        schema=vol.Schema({vol.Optional("notification_id"): cv.string}),
+        schema=vol.Schema(
+            {
+                vol.Optional("notification_id"): cv.string,
+                vol.Optional("clear_snapshots"): cv.boolean,
+            }
+        ),
         supports_response=SupportsResponse.OPTIONAL,
     )
 

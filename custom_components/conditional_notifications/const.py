@@ -19,6 +19,7 @@ DEFAULT_OPTIONS: Final = {
     "history_retention_days": 30,
     "history_max_records": 500,
     "retain_content": True,
+    "allow_userless_llm": True,
     "delivery": {
         "persistent_notification": True,
         "notify_entities": [],

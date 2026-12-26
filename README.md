@@ -88,9 +88,9 @@ After adding the integration, a **Conditional Notifications** item appears in th
 
 The panel contains:
 
-- **Active** — notifications currently waiting for something to happen;
-- **Paused** — notifications you have temporarily stopped;
-- **History** — previous activity and notification results;
+- **Active** — notifications currently waiting for something to happen
+- **Inactive** — paused, disabled, completed and failed watches
+- **History** — previous activity and notification results
 - **Expired** — watches which reached their expiry time.
 
 ### Create your first conditional notification
@@ -232,6 +232,10 @@ A “no event” notification is sent only if no qualifying occurrence was accep
 
 The panel embeds Home Assistant's trigger and condition editors. Existing `type:` definitions continue to work; editing a legacy fragment through the native editor converts only that fragment. Native definitions use `trigger:` and `condition:`. Native trigger groups count as one correlation slot and use OR semantics within that slot.
 
+Native conditions receive Home Assistant's live trigger objects and rendered trigger variables. An explicit trigger ID is preserved. Without one, the ID is the zero-based slot number as a string, including any external trigger slots. Branches in one group share that default ID.
+
+Current-state matching supports one entity, including a one-item entity list. Transformed numeric values, dynamic durations and other rules that cannot be checked faithfully wait for Home Assistant's own trigger. An unavailable or unknown entity cannot qualify through a retained attribute. A disabled resolution listener leaves repeat deliveries available. Expiry ends any active occurrence.
+
 Administrators can use Home Assistant's available native trigger and condition types. Non-admin owners are limited to observers that can be checked against their entity/event read permissions. Native observer templates, including trigger variables and templated durations, require an administrator. Registry UUID references are resolved before checking permissions.
 
 See [Native automation configuration](docs/NATIVE_AUTOMATION.md) for stored shapes and the permission boundary. This remains a notification integration: it does not execute arbitrary action sequences, reminders, or deferred actions.
@@ -336,6 +340,8 @@ Allow a fixed number of accepted notifications, then stop.
 
 The remaining count is saved and survives a Home Assistant restart. If template rendering fails or every delivery channel fails, that attempt does not consume the repeat count. A qualifying trigger still counts as having happened for no-event expiry handling, so a provider failure does not turn into a misleading “nothing happened” alert.
 
+While sends overlap, each pending send holds one slot. A failure frees only its own slot. The latest outcome follows the order in which the watch accepted the triggers, even if an earlier provider call finishes last.
+
 ## Timing controls
 
 ### Cooldown
@@ -364,6 +370,8 @@ If the state stops matching before the duration is reached, the pending occurren
 
 ### Availability and expiry
 
+The deadline continues to run while a watch is paused. Each deadline is handled once, including across reloads. Changing the title, pausing or toggling an expired watch cannot send the expiry message again. Set a new future deadline or remove the expired deadline to watch again.
+
 You can limit when a notification is active using:
 
 - `available_from` — do not accept occurrences before this time;
@@ -390,13 +398,12 @@ You can change the integration-wide defaults under:
 
 **Settings → Devices & services → Conditional Notifications → Configure**
 
-You can configure:
+Use these settings to choose which features are available.
 
-- whether the sidebar panel is shown;
-- whether persistent notifications are used by default;
-- default `notify` targets;
-- history retention;
-- whether rendered notification titles and messages are retained in history.
+- Show or hide the sidebar panel.
+- Choose persistent notifications, notify targets and voice satellites.
+- Set history limits and choose whether to retain notification content and event details.
+- Allow or block voice tools for requests without a signed-in user.
 
 New notifications default to **Use my notification defaults**, so you do not need to choose the same delivery method every time.
 
@@ -406,7 +413,7 @@ Modern Home Assistant `notify` entities are supported using `notify.send_message
 
 Assist satellite entities can be selected for voice announcements. They receive the message through `assist_satellite.announce`; the title is not spoken.
 
-If more than one delivery channel is configured, failure of one channel does not prevent the others from being attempted.
+The editor preview lists the effective destinations and warns if the owner has no usable target. It cannot verify that a device is online. Each distinct target within a channel is tried once. For example, `mobile_app_phone` and `notify.MOBILE_APP_PHONE` refer to the same service. New or changed custom service names must match Home Assistant’s service format. If an older watch contains a malformed service name, its other channels keep working while you correct it. A failed channel does not prevent delivery to the others.
 
 ### Companion App options
 
@@ -427,6 +434,10 @@ If a service target does not support Companion options, that channel may report 
 ### Test delivery
 
 The **Test** option renders and sends the notification using the real configured delivery channels.
+
+The panel reports whether all, some or none of the channels succeeded. It shows the first failed channel and the provider's error when available. Success means that Home Assistant accepted the request. It cannot confirm that a person saw the alert.
+
+Test uses the latest trigger when available. Before the first occurrence it uses a sample of the first configured trigger, including the configured named signal, event filters or current numeric reading when available. A sample cannot predict arbitrary event fields or execute a future trigger's variables.
 
 A test does **not**:
 
@@ -465,10 +476,13 @@ Common fields include:
 ### All trigger types
 
 - `type`
+- `friendly_name` (the entity name, event type, external signal name or trigger kind)
 - `trigger_index`
 - `timestamp`
 
 ### State triggers
+
+For legacy state triggers, `from_state` and `to_state` are scalar values. For native ones they are Home Assistant state snapshots. For example, use `{{ trigger.to_state.state }}` when a new state exists. Check for a missing previous state on initial matches.
 
 - `entity_id`
 - `friendly_name`
@@ -477,6 +491,8 @@ Common fields include:
 - `attribute`
 
 ### Numeric-state triggers
+
+The numeric aliases expose readings from the state or selected attribute, before any native `value_template` transformation.
 
 - `value`
 - `previous_value`
@@ -530,9 +546,13 @@ Conditional Notifications provides Home Assistant actions under the `conditional
 
 These are useful when another automation, script, integration, or advanced workflow needs to manage conditional notifications.
 
-Create and update use the same definition format as the sidebar panel.
+Create and update use the same definition format as the sidebar panel. For updates, omitted fields keep their saved values. Set an optional field such as `cooldown` or `resolve_when` to `null` to remove it. When clearing `expires_at`, also set `notify_on_expiry` to `false`. The editor sends these changes automatically. Changing only the title or message keeps the count, cooldown and any pending resolution.
 
 Existing notifications can be referenced by their ID, semantic key, or exact name. If a reference could mean more than one notification, the integration returns possible matches rather than guessing.
+
+An entity hint in a conversation can narrow an ambiguous exact match. An unknown reference always fails, even when the hinted entity has just one watch. To clear a single watch’s history, supply its ID. Blank references are rejected. Only an administrator or internal automation can omit the reference to clear all history.
+
+By default, `clear_history` keeps each watch's latest trigger and delivery details. Set `clear_snapshots: true` to remove those details too. Counts, timing and active occurrences are preserved. Wait for any in-progress send to finish before clearing snapshots.
 
 ### `test` versus `trigger_now`
 
@@ -547,7 +567,7 @@ Conditional Notifications also registers a Home Assistant LLM API.
 
 If you use a compatible Home Assistant conversation agent, you can select the **Conditional Notifications** LLM API in that agent's LLM API options.
 
-It provides structured tools which can create, inspect, list, update, pause, resume, enable, disable, duplicate, test, and delete conditional notifications.
+It provides structured tools which can create, inspect, list, update, pause, resume, enable, disable, re-arm, duplicate, test, and delete conditional notifications. `ListConditionalNotifications` returns summaries including IDs, status and progress. Use `GetConditionalNotification` for the full definition and latest result.
 
 The LLM tools are deliberately limited to Conditional Notifications definitions. They cannot use this integration as a way to run arbitrary Home Assistant services or arbitrary action sequences.
 
@@ -573,6 +593,8 @@ Saved information includes items such as:
 For minimum-duration checks, the integration takes a conservative approach after a restart: time which elapsed before the restart is not assumed to have been continuously proven. This prevents a restart from creating a false duration-based occurrence.
 
 Partial `all_within` correlations are also deliberately cleared on restart or listener rebuild. A complete fresh set of matching triggers must occur after listeners are active again, so events on opposite sides of downtime are never joined together.
+
+An ordinary repeat delivery keeps the same listeners. Other pending durations and the next partial `all_within` match continue across that delivery. An edit that needs new listeners replaces the old ones only after Home Assistant accepts the whole set. If attachment fails at a scheduled start, the watch is disabled and History records the error.
 
 ## Status and history
 
@@ -600,7 +622,9 @@ History may include events such as:
 - expiry;
 - no-event notification delivery.
 
-History is automatically bounded by both age and a maximum record count. Age retention is also checked hourly while idle. The panel initially shows 200 matching records and offers **Load more history** to access the rest of the retained results.
+History is bounded by both age and a maximum record count. Age retention is also checked hourly while idle. The panel fetches the latest 200 visible records first. Search filters the loaded records. Select **Load more history** to include older entries. Details fetches up to 25 recent entries for the selected watch independently.
+
+Use **Inactive** to find watches that need attention. **Enable** resumes a disabled watch after a permissions or configuration problem has been corrected. It keeps the count and any pending resolution. Once a watch has used its last slot and finished resolving, use **Re-arm** in Details to start a fresh cycle. Edit an expired watch's deadline to start watching again.
 
 The optional `sensor.conditional_notifications_active` entity contains only small summary information. Conditional notification definitions are not stored in that entity's attributes or written into Recorder rows.
 
@@ -608,13 +632,17 @@ The optional `sensor.conditional_notifications_active` entity contains only smal
 
 Conditional Notifications uses Home Assistant's authenticated user identity.
 
-Normal users can see and manage only their own conditional notifications. Home Assistant administrators may manage all records.
+Normal users can manage their own conditional notifications. They can also view and duplicate shared system watches. Home Assistant administrators may manage all records.
 
-Observation permissions are checked again before accepting triggers, resolutions, and tests. If the owner loses access, the watch stops with an error before recording the new event. Restore the required permissions and re-enable the watch to resume observation.
+Observation permissions are checked at startup, before accepting triggers, resolutions and tests, and before sending messages, including no-event expiry alerts. If the owner loses access, the watch stops with an error. It stays in **Inactive** across restarts and keeps its progress. A skipped send or a confirmed failure releases its slot. A send already accepted by a provider still counts. Restore the required permissions and re-enable the watch to resume observation.
 
 Browser and LLM requests use the authenticated Home Assistant user; they cannot simply provide a different owner ID.
 
-Actions called internally without a Home Assistant user context create shared/system-owned records.
+Actions and voice requests without a Home Assistant user context create shared system-owned records. Shared definitions and their retained history are visible to signed-in users while the watch exists. The panel labels these watches as **Shared** and hides management controls for ordinary users.
+
+By default, voice requests without an identified user can manage shared watches with system privileges, including full Home Assistant templates and legacy notify services. Only expose this API to trusted agents and satellites. Turn off **Allow notification tools without a signed-in user** in Configure to require an identified user for these tools. This setting leaves internal Home Assistant automations unchanged.
+
+Turning off content retention omits rendered content, trigger payloads, condition values and provider errors from new history entries. It does not erase existing history or the latest trigger and delivery details on each watch. Runtime snapshots are bounded in size. Unsupported event objects are replaced with a placeholder so they cannot prevent other watches from being saved.
 
 Diagnostics contain only limited aggregate information and preferences. They do not include full conditional-notification definitions, notification content, tokens, or webhook IDs.
 
@@ -661,9 +689,9 @@ Reload the integration if necessary.
 
 ### A notification disappeared after reload
 
-The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. A successful repair preserves the watch ID and original owner and begins a fresh observation cycle. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
+The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. If a damaged field needs a new format, the editor shows the original value for comparison. Review the changes and correct or remove any incomplete rows before saving. A successful repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
 
-Malformed trigger or condition entries remain visible as incomplete fields that require correction. They are not silently removed during repair. The editor holds its submitted values while a save is pending.
+Malformed trigger or condition entries remain visible as incomplete fields that require correction. If delivery settings were malformed, compare the original values shown in the editor with the corrected destinations and confirm that you have reviewed them. The editor holds its submitted values while a save is pending.
 
 Dates in the editor use the browser timezone. Recurring hours use Home Assistant's configured timezone; the editor displays both timezone names.
 
@@ -677,9 +705,15 @@ The following details are mainly relevant to developers, contributors, or anyone
 
 Conditional Notifications stores its records in Home Assistant's versioned storage. Runtime listeners and timers are reconstructed when the config entry is loaded.
 
+If Home Assistant cannot write the store, check **Settings → System → Repairs** and the Home Assistant logs. Recent changes remain in memory and may be lost on restart. If a watch cannot save its occurrence count, it skips that send and releases the slot. The watch also skips resolution and expiry messages when it cannot save those changes. After correcting storage, save a watch to verify that the warning clears. This does not replay missed messages.
+
+The `conditional_notifications/history` WebSocket command still returns an array when no paging options are supplied. A `limit` of 1–200 or a cursor requests a page containing `items`, `total`, `next_cursor` and `reset`. Use `before` for older entries or `since` for newer ones, passing an event ID. The server applies ownership filters first. Replace cached rows when `reset` is true.
+
 Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Editing or deleting a record invalidates its previous listeners and pending duration callback.
 
-An occurrence reservation and its count are saved before notification providers are called. A completed all-channel or template failure rolls back the repeat count. There is no automatic provider retry loop; a crash after reservation retains conservative durable progress.
+The integration saves the occurrence count before calling providers. It releases that slot on a known total failure. If shutdown interrupts provider dispatch, a channel might already have accepted the message. History records the interruption and the count stays reserved to avoid duplicate sends. A crash after reservation also retains that count. The integration does not automatically retry delivery.
+
+Watches can listen for another watch's lifecycle events. Each watch participates at most once in a recent chain, with a limit of 16 hops. Only successful deliveries emit `conditional_notifications_triggered`.
 
 Concurrent callbacks re-check the current record revision and status before accepting an occurrence.
 

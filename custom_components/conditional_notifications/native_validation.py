@@ -7,7 +7,7 @@ from copy import deepcopy
 from typing import Any
 
 from .native_automation import is_native_condition, is_native_trigger
-from .validation import DefinitionError
+from .validation import DefinitionError, validate_storage
 from .validation import validate_definition as _validate_legacy_definition
 
 _MAX_NATIVE_DEPTH = 12
@@ -33,6 +33,8 @@ def _validate_native_value(value: Any, path: str, depth: int, counter: list[int]
             )
         return
     if isinstance(value, int):
+        if not -(2**63) <= value < 2**64:
+            raise DefinitionError(path, "integer is outside the storage range")
         return
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -162,4 +164,7 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
     if native_resolution is not None:
         normalized["resolve_when"] = native_resolution
 
+    if native_triggers or native_conditions or native_resolution is not None:
+        # The legacy validation pass saw only placeholders for these fragments.
+        validate_storage(normalized)
     return normalized

@@ -34,6 +34,19 @@ class ConditionalNotificationsPanel extends BasePanel {
         detail:
           "The expiry deadline has passed, so this notification is no longer watching.",
       };
+    if (record.status === "error")
+      return {
+        state: "Needs attention",
+        detail:
+          record.last_ignored_reason ||
+          "Check the trigger and permissions, then enable this notification.",
+      };
+    if (record.status === "resolved" || this.completed(record))
+      return {
+        state: record.status === "resolved" ? "Resolved" : "Completed",
+        detail:
+          "The notification has completed. Re-arm it to start a new cycle.",
+      };
     if (!record.enabled)
       return {
         state: "Disabled",
@@ -82,7 +95,9 @@ class ConditionalNotificationsPanel extends BasePanel {
   }
 
   historyForRecord(recordId, limit = 25) {
-    return (this.history || [])
+    const history =
+      this.detailHistoryId === recordId ? this.detailHistory : this.history;
+    return (history || [])
       .filter((item) => item.notification_id === recordId)
       .slice(0, limit);
   }
@@ -91,6 +106,8 @@ class ConditionalNotificationsPanel extends BasePanel {
     const rows = Array.isArray(results) ? results : [];
     if (!rows.length) return "No delivery attempt has been recorded yet.";
     const successes = rows.filter((item) => item.success).length;
+    if (rows.length === 1)
+      return successes ? "Delivery succeeded." : "Delivery failed.";
     if (successes === rows.length)
       return `All ${rows.length} configured delivery channel${rows.length === 1 ? "" : "s"} succeeded.`;
     if (!successes)
@@ -129,8 +146,8 @@ class ConditionalNotificationsPanel extends BasePanel {
   openDetails(record) {
     this.detailId = record?.id || null;
     this._focusDetailsOnRender = Boolean(this.detailId);
+    if (this.detailId) void this.loadDetailHistory?.(this.detailId);
     this.render();
-    if (this.detailId) void this.ensureHistoryLoaded?.();
   }
 
   closeDetails() {
@@ -142,16 +159,58 @@ class ConditionalNotificationsPanel extends BasePanel {
       ?.focus();
   }
 
+  completed(record) {
+    return (
+      !record.enabled &&
+      !record.active_occurrence &&
+      ((record.definition?.repeat_policy === "once" &&
+        record.notification_count > 0) ||
+        record.remaining_notifications === 0)
+    );
+  }
+
+  watchControl(record, className = "") {
+    if (
+      record.can_manage === false ||
+      record.status === "expired" ||
+      this.completed(record)
+    )
+      return "";
+    const action = !record.enabled
+      ? "enable"
+      : record.paused
+        ? "resume"
+        : "pause";
+    return `<button class="${className}" data-action="${action}" data-id="${esc(record.id)}">${label(action)}</button>`;
+  }
+
   renderCard(record) {
-    const trigger = record.definition.triggers
-      .map((t) => this.triggerSummary(t))
-      .join(" or ");
+    const trigger = this.preview(record.definition).watching;
     const eligibility = this.eligibilitySummary(record);
-    return `<article class="card status-card" tabindex="0" data-details-card="${record.id}" aria-label="View details for ${esc(record.name)}"><div class="card-top"><div class="status-icon ${record.status}">●</div><div class="grow"><h3>${esc(record.name)}</h3><p>${esc(trigger)}</p></div><span class="badge">${esc(record.status)}</span></div><div class="meta"><span>🔔 ${record.notification_count} sent${record.remaining_notifications !== null ? ` · ${record.remaining_notifications} remaining` : ""}</span><span>◷ ${esc(eligibility.state)}</span>${record.definition.expires_at ? `<span>⌛ ${fmt(record.definition.expires_at)}</span>` : ""}${record.last_ignored_reason ? `<span>ⓘ Last ignored: ${esc(record.last_ignored_reason)}</span>` : ""}</div><div class="quick"><button data-details="${record.id}">Details</button><button data-action="${record.paused ? "resume" : "pause"}" data-id="${record.id}">${record.paused ? "Resume" : "Pause"}</button><button data-action="test" data-id="${record.id}">Test</button><button data-action="duplicate" data-id="${record.id}">Duplicate</button><button data-edit="${record.id}">Edit</button><button class="danger" data-action="delete" data-id="${record.id}">Delete</button></div></article>`;
+    const id = esc(record.id);
+    const manage = record.can_manage !== false;
+    return `<article class="card status-card" tabindex="0" data-details-card="${id}" aria-label="View details for ${esc(record.name)}">
+      <div class="card-top"><div class="status-icon ${esc(record.status)}">●</div>
+      <div class="grow"><h3>${esc(record.name)}</h3><p>${esc(trigger)}</p></div><span class="badge">${esc(record.status)}</span></div>
+      <div class="meta"><span>🔔 ${esc(record.notification_count)} sent${Number.isInteger(record.remaining_notifications) ? ` · ${esc(record.remaining_notifications)} remaining` : ""}</span>
+      <span>◷ ${esc(eligibility.state)}</span>
+      ${record.owner_id === null ? `<span>${manage ? "Shared" : "Shared · read only"}</span>` : ""}
+      ${record.definition.expires_at ? `<span>⌛ ${fmt(record.definition.expires_at)}</span>` : ""}
+      ${record.last_ignored_reason ? `<span>ⓘ ${esc(record.last_ignored_reason)}</span>` : ""}</div>
+      <div class="quick"><button data-details="${id}">Details</button>
+      ${this.watchControl(record)}
+      ${manage ? `<button data-action="test" data-id="${id}">Test</button>` : ""}
+      <button data-action="duplicate" data-id="${id}">Duplicate</button>
+      ${manage ? `<button data-edit="${id}">Edit</button><button class="danger" data-action="delete" data-id="${id}">Delete</button>` : ""}
+      </div></article>`;
   }
 
   renderDetailHistory(record) {
     const entries = this.historyForRecord(record.id);
+    if (this.detailHistoryError)
+      return `<p role="alert">Couldn't load this watch's history. ${esc(this.detailHistoryError)}</p><button class="secondary" id="retry-detail-history">Retry</button>`;
+    if (this.detailHistoryLoading && !entries.length)
+      return '<p role="status">Loading recent history…</p>';
     if (!entries.length)
       return `<p class="muted">No lifecycle history has been recorded for this notification yet.</p>`;
     return `<div class="detail-timeline">${entries.map((item) => `<div class="detail-history-item"><span class="dot"></span><div class="grow"><div class="detail-history-head"><strong>${esc(item.summary)}</strong><span class="badge">${esc(item.event)}</span></div><p>${fmt(item.timestamp)}</p>${item.details && Object.keys(item.details).length ? `<details class="history-details"><summary>Technical details</summary><div class="detail-pairs">${this.compactDetails(item.details)}</div></details>` : ""}</div></div>`).join("")}</div>`;
@@ -175,11 +234,14 @@ class ConditionalNotificationsPanel extends BasePanel {
       record.remaining_notifications === null
         ? "Not limited"
         : record.remaining_notifications;
-    const resolution = record.definition.resolve_when
-      ? record.active_occurrence
-        ? "Waiting for resolution"
-        : `Configured: ${this.triggerSummary(record.definition.resolve_when)}`
-      : "Not configured";
+    const resolution =
+      record.definition.resolve_when?.enabled === false
+        ? "Disabled"
+        : record.definition.resolve_when
+          ? record.active_occurrence
+            ? "Waiting for resolution"
+            : `Configured: ${this.triggerSummary(record.definition.resolve_when)}`
+          : "Not configured";
 
     return `<div class="scrim detail-scrim" role="presentation"><div class="dialog detail-dialog" role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <header><div><h2 id="detail-title">${esc(record.name)}</h2><p>${esc(record.description || "Notification status and troubleshooting")}</p></div><button class="icon" id="close-details" aria-label="Close details">×</button></header>
@@ -214,7 +276,17 @@ class ConditionalNotificationsPanel extends BasePanel {
 
       <section class="technical"><details><summary>Record information</summary><div class="detail-grid compact"><div><span>Created</span><strong>${fmt(record.created_at)}</strong></div><div><span>Updated</span><strong>${fmt(record.updated_at)}</strong></div><div><span>Revision</span><strong>${esc(record.revision)}</strong></div><div><span>ID</span><strong class="mono">${esc(record.id)}</strong></div></div></details></section>
     </div>
-    <footer><button class="secondary" id="detail-edit">Edit</button><button class="secondary" id="detail-rearm">Re-arm</button><button class="secondary" data-action="test" data-id="${record.id}">Test</button><button class="secondary" data-action="${record.paused ? "resume" : "pause"}" data-id="${record.id}">${record.paused ? "Resume" : "Pause"}</button><button class="primary" id="close-details-footer">Close</button></footer>
+    <footer>
+      ${
+        record.can_manage === false
+          ? "<span>Shared · read only</span>"
+          : `<button class="secondary" id="detail-edit">Edit</button>
+         ${record.status === "expired" ? "" : '<button class="secondary" id="detail-rearm">Re-arm</button>'}
+         <button class="secondary" data-action="test" data-id="${esc(record.id)}">Test</button>
+         ${this.watchControl(record, "secondary")}`
+      }
+      <button class="primary" id="close-details-footer">Close</button>
+    </footer>
   </div></div>`;
   }
 
@@ -224,7 +296,7 @@ class ConditionalNotificationsPanel extends BasePanel {
         !this.search ||
         JSON.stringify(h).toLowerCase().includes(this.search.toLowerCase()),
     );
-    if (!entries.length) return super.renderHistory();
+    if (!entries.length && !this.historyCursor) return super.renderHistory();
     const limit = this.historyVisibleCount || 200;
     return `<div class="timeline">${entries
       .slice(0, limit)
@@ -234,7 +306,7 @@ class ConditionalNotificationsPanel extends BasePanel {
       )
       .join(
         "",
-      )}</div><p>Showing ${Math.min(limit, entries.length)} of ${entries.length} retained records.</p>${entries.length > limit ? '<button class="secondary" id="more-history">Load more history</button>' : ""}`;
+      )}</div><p>${this.search ? `${Math.min(limit, entries.length)} matches in ${this.history.length} loaded records.` : `Showing ${Math.min(limit, entries.length)} of ${this.historyTotal ?? entries.length} retained records.`}</p>${entries.length > limit || this.historyCursor ? `<button class="secondary" id="more-history" ${this.historyLoading ? "disabled" : ""}>Load more history</button>` : ""}`;
   }
 
   bind() {
@@ -271,6 +343,11 @@ class ConditionalNotificationsPanel extends BasePanel {
 
   bindDetails() {
     const root = this.shadowRoot;
+    root
+      .querySelector("#retry-detail-history")
+      ?.addEventListener("click", () => {
+        void this.loadDetailHistory(this.detailId);
+      });
     root
       .querySelector("#close-details")
       ?.addEventListener("click", () => this.closeDetails());

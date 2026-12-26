@@ -55,21 +55,29 @@ class ConditionalNotificationsPanel extends BasePanel {
     this._conditionalNotificationsReadyConnection = undefined;
   }
 
-  clearLiveSubscription(unsubscribe = false) {
+  async releaseSubscription(unsubscribe) {
+    try {
+      await unsubscribe?.();
+    } catch {
+      // The old connection may already be gone. Its callbacks are invalidated.
+    }
+  }
+
+  clearLiveSubscription() {
     this.subscriptionGeneration = (this.subscriptionGeneration || 0) + 1;
     this.subscriptionPromise = undefined;
     const oldUnsubscribe = this.unsubscribe;
     this.unsubscribe = undefined;
-    if (unsubscribe) oldUnsubscribe?.();
+    void this.releaseSubscription(oldUnsubscribe);
   }
 
   handleConnectionReady() {
-    // Home Assistant does not restore this integration's server-side subscription
-    // after a dropped websocket. Discard the stale handle and establish a new one.
-    this.clearLiveSubscription(false);
+    this.clearLiveSubscription();
 
     if (this.loaded) {
-      return this.refresh(true).then(() => this.ensureSubscription());
+      // Queue the subscription first so changes during the snapshot are replayed.
+      void this.ensureSubscription();
+      return this.refresh(true);
     }
 
     // Supersede an initial request that may have started on the dead connection.
@@ -138,7 +146,7 @@ class ConditionalNotificationsPanel extends BasePanel {
 
   disconnectedCallback() {
     this.detachConnectionReadyListener();
-    this.clearLiveSubscription(true);
+    this.clearLiveSubscription();
     this.loadGeneration = (this.loadGeneration || 0) + 1;
     this.refreshGeneration = (this.refreshGeneration || 0) + 1;
     this.loadPromise = undefined;

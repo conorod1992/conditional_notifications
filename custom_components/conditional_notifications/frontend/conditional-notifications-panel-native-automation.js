@@ -109,8 +109,42 @@ function nativeConditions(definition) {
   return (definition.conditions || []).map(toNativeCondition).filter(Boolean);
 }
 
+function preserveRows(existing, replacement, project) {
+  // HA emits the entire list even when one field changes. Match unchanged
+  // projections once each, preferring the same position for duplicate rows.
+  const rows = existing.map((original) => ({
+    original,
+    value: project(original),
+  }));
+  const restored = replacement.map((next, index) => {
+    if (!rows[index] || !sameAutomationValue(rows[index].value, next))
+      return undefined;
+    const { original } = rows[index];
+    rows[index] = undefined;
+    return original;
+  });
+  return replacement.map((next, index) => {
+    if (restored[index]) return restored[index];
+    const match = rows.findIndex(
+      (row) => row && sameAutomationValue(row.value, next),
+    );
+    if (match < 0) return clone(next);
+    const { original } = rows[match];
+    rows[match] = undefined;
+    return original;
+  });
+}
+
+function mergeNativeConditions(existing, replacement) {
+  return preserveRows(existing || [], replacement, toNativeCondition);
+}
+
 function mergeNativeTriggers(existing, replacement) {
-  const remaining = replacement.map(clone);
+  const remaining = preserveRows(
+    (existing || []).filter((row) => !isNamedTrigger(row)),
+    replacement,
+    toNativeTrigger,
+  );
   const merged = [];
   for (const trigger of existing || []) {
     if (isNamedTrigger(trigger)) {
@@ -174,8 +208,16 @@ function findNativeAutomationList(root) {
 }
 
 function sameAutomationValue(left, right) {
+  const canonical = (_key, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value;
   try {
-    return JSON.stringify(left) === JSON.stringify(right);
+    return JSON.stringify(left, canonical) === JSON.stringify(right, canonical);
   } catch (_error) {
     return false;
   }
@@ -339,11 +381,19 @@ function entityLabel(instance, entityId) {
 
 function simpleCurrentStateCandidate(trigger) {
   const native = toNativeTrigger(trigger);
+  const entity =
+    Array.isArray(native?.entity_id) && native.entity_id.length === 1
+      ? native.entity_id[0]
+      : native?.entity_id;
   return Boolean(
     native &&
     (native.trigger === "state" || native.platform === "state") &&
-    typeof native.entity_id === "string" &&
+    typeof entity === "string" &&
+    (native.enabled === undefined || native.enabled === true) &&
+    native.not_from === undefined &&
+    native.not_to === undefined &&
     native.to !== undefined &&
+    native.to !== null &&
     !Array.isArray(native.to),
   );
 }
@@ -408,6 +458,25 @@ class ConditionalNotificationsPanel extends BasePanel {
       return `${entityLabel(this, trigger.entity_id)} calendar event ${trigger.event || "changes"}`;
     if (kind === "sun") return `${trigger.event || "sun"} trigger fires`;
     return `Home Assistant ${String(kind).replaceAll("_", " ")} trigger fires`;
+  }
+
+  preview(definition) {
+    const preview = super.preview(definition);
+    if (definition.resolve_when?.enabled === false)
+      preview.resolution = "Automatic resolution is disabled";
+    const hasNativeState = (definition.triggers || []).some(
+      (row) => (row?.trigger || row?.platform) === "state",
+    );
+    if (
+      hasNativeState &&
+      [definition.title, definition.message].some((text) =>
+        /trigger\.(from_state|to_state)\b(?!\s*(\.|\[))/.test(text || ""),
+      )
+    ) {
+      preview.template =
+        "Native state triggers provide state objects. Use trigger.to_state.state for the new state value. Check the message with Test after saving.";
+    }
+    return preview;
   }
 
   conditionSummary(condition) {
@@ -650,11 +719,12 @@ class ConditionalNotificationsPanel extends BasePanel {
       .querySelector("#native-ha-conditions")
       ?.addEventListener("value-changed", (event) => {
         const value = event.detail?.value ?? event.currentTarget.value ?? [];
-        definition.conditions = clone(Array.isArray(value) ? value : [value]);
-        syncNativeAutomationSelectorValue(
-          event.currentTarget,
+        const replacement = Array.isArray(value) ? value : [value];
+        definition.conditions = mergeNativeConditions(
           definition.conditions,
+          replacement,
         );
+        syncNativeAutomationSelectorValue(event.currentTarget, replacement);
         normalizeNativeAutomationLayout(event.currentTarget);
         this.markDirty();
         this.updatePreview();
@@ -748,7 +818,11 @@ class ConditionalNotificationsPanel extends BasePanel {
         syncNativeAutomationSelectorValue(event.currentTarget, triggers);
         normalizeNativeAutomationLayout(event.currentTarget);
         if (triggers.length === 1) {
-          definition.resolve_when = triggers[0];
+          definition.resolve_when = preserveRows(
+            definition.resolve_when ? [definition.resolve_when] : [],
+            triggers,
+            toNativeTrigger,
+          )[0];
           this._nativeResolutionError = undefined;
         } else {
           this._nativeResolutionError =
@@ -832,6 +906,7 @@ export {
   ConditionalNotificationsPanel,
   constrainNativeAutomationTree,
   ensureNativeAutomationTranslations,
+  mergeNativeConditions,
   mergeNativeTriggers,
   normalizeNativeAutomationLayout,
   simpleCurrentStateCandidate,

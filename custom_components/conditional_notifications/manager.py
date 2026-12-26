@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from copy import deepcopy
+from dataclasses import fields, replace
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -20,15 +21,20 @@ from .conditions import (
     async_evaluate_conditions,
     is_unknown_state,
     numeric_matches,
+    numeric_value,
     state_value,
     zone_matches,
 )
 from .const import DEFAULT_OPTIONS, DOMAIN, EVENTS, SIGNAL_CHANGED
-from .delivery import async_clear, async_deliver, async_render
+from .delivery import DeliveryInterrupted, async_clear, async_deliver, async_render
+from .lifecycle_events import LifecycleEvents
 from .models import HistoryItem, NotificationRecord, duration_seconds, parse_datetime, utc_iso
+from .preview import preview_trigger
+from .reservations import DeliveryReservations
+from .snapshots import runtime_snapshot
 from .storage import NotificationStore
 from .triggers import RuntimeSubscriptions, attach_trigger
-from .validation import DefinitionError, validate_definition
+from .validation import DefinitionError, validate_definition, validate_service_targets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,9 +67,8 @@ class NotificationManager:
         self._subscribers: set[Any] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down = False
-        self._inflight_deliveries: set[tuple[str, int, str]] = set()
-        self._delivery_tasks: dict[tuple[str, int, str], asyncio.Task[Any]] = {}
-        self._pending_resolutions: dict[tuple[str, int, str], dict[str, Any]] = {}
+        self._deliveries: dict[tuple[str, int], DeliveryReservations] = {}
+        self._pending_resolutions: dict[tuple[str, int], dict[str, Any]] = {}
 
     def _task_store(self) -> set[asyncio.Task[Any]]:
         store = getattr(self, "_tasks", None)
@@ -72,23 +77,16 @@ class NotificationManager:
             self._tasks = store
         return store
 
-    def _delivery_store(self) -> set[tuple[str, int, str]]:
-        store = getattr(self, "_inflight_deliveries", None)
-        if store is None:
-            store = set()
-            self._inflight_deliveries = store
-        return store
-
-    def _delivery_task_store(self) -> dict[tuple[str, int, str], asyncio.Task[Any]]:
-        store = getattr(self, "_delivery_tasks", None)
+    def _delivery_store(self) -> dict[tuple[str, int], DeliveryReservations]:
+        store = getattr(self, "_deliveries", None)
         if store is None:
             store = {}
-            self._delivery_tasks = store
+            self._deliveries = store
         return store
 
     def _pending_resolution_store(
         self,
-    ) -> dict[tuple[str, int, str], dict[str, Any]]:
+    ) -> dict[tuple[str, int], dict[str, Any]]:
         store = getattr(self, "_pending_resolutions", None)
         if store is None:
             store = {}
@@ -97,6 +95,11 @@ class NotificationManager:
 
     def _is_shutting_down(self) -> bool:
         return bool(getattr(self, "_shutting_down", False))
+
+    def require_available(self) -> None:
+        """Reject stale handles retained across an entry reload."""
+        if self._is_shutting_down():
+            raise HomeAssistantError("Conditional Notifications is reloading")
 
     def _schedule_task(self, coroutine: Any) -> asyncio.Task[Any] | None:
         """Create a task owned by this manager so unload can cancel it safely."""
@@ -111,6 +114,7 @@ class NotificationManager:
         return task
 
     def _require_current_record(self, record: NotificationRecord) -> NotificationRecord:
+        self.require_available()
         current = self.store.records.get(record.id)
         if current is not record:
             raise NotFound(f"Conditional notification '{record.id}' no longer exists")
@@ -133,16 +137,28 @@ class NotificationManager:
                 "finish and try again"
             )
 
+    def _revision_live(self, record: NotificationRecord, revision: int) -> bool:
+        """Check again after waiting for a lock, an owner lookup or rendering."""
+        return (
+            not self._is_shutting_down()
+            and self.store.records.get(record.id) is record
+            and record.revision == revision
+        )
+
+    async def _async_authorize_occurrence(self, record: NotificationRecord, revision: int) -> bool:
+        """Check the live revision and let the owner-aware manager recheck access."""
+        return self._revision_live(record, revision)
+
     def _clear_delivery_state(self, record_id: str) -> list[asyncio.Task[Any]]:
         keys = [key for key in self._delivery_store() if key[0] == record_id]
         tasks: list[asyncio.Task[Any]] = []
         current_task = asyncio.current_task()
         for key in keys:
-            self._delivery_store().discard(key)
+            reservations = self._delivery_store().pop(key)
             self._pending_resolution_store().pop(key, None)
-            task = self._delivery_task_store().pop(key, None)
-            if task is not None and task is not current_task:
-                tasks.append(task)
+            for _, task in reservations.pending.values():
+                if task is not None and task is not current_task:
+                    tasks.append(task)
         return tasks
 
     async def async_initialize(self) -> None:
@@ -177,23 +193,33 @@ class NotificationManager:
         if needs_save:
             await self.store.async_save()
 
-    async def async_shutdown(self) -> None:
+    async def async_shutdown(self, *, save: bool = True) -> None:
         self._shutting_down = True
         for runtime in self._runtimes.values():
             runtime.cancel()
         self._runtimes.clear()
 
-        tasks = list(self._task_store())
+        tasks = set(self._task_store())
+        # Service and WebSocket calls can own a reservation without being a
+        # listener task. Finish their cancellation before taking the final snapshot.
+        tasks.update(
+            task
+            for group in self._delivery_store().values()
+            for _, task in group.pending.values()
+            if task is not None and task is not asyncio.current_task()
+        )
+        if current_task := asyncio.current_task():
+            tasks.discard(current_task)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._task_store().clear()
         self._delivery_store().clear()
-        self._delivery_task_store().clear()
         self._pending_resolution_store().clear()
         self._subscribers.clear()
-        await self.store.async_save()
+        if save:
+            await self.store.async_save()
 
     @callback
     def subscribe(self, listener: Any) -> Any:
@@ -225,13 +251,24 @@ class NotificationManager:
         """Prompt persistent WebSocket subscribers to refresh after manager replacement."""
         self._broadcast("reloaded", None, "")
 
-    def _event(self, event: str, record: NotificationRecord) -> None:
+    @cached_property
+    def _lifecycle_events(self) -> LifecycleEvents:
+        return LifecycleEvents()
+
+    def _event(
+        self, event: str, record: NotificationRecord, trigger: dict[str, Any] | None = None
+    ) -> None:
         if self._is_shutting_down():
             return
         if event in EVENTS:
             self.hass.bus.async_fire(
                 f"{DOMAIN}_{event}",
-                {"notification_id": record.id, "name": record.name, "status": record.status},
+                {
+                    "notification_id": record.id,
+                    "name": record.name,
+                    "status": record.status,
+                    **self._lifecycle_events.metadata(record.id, trigger),
+                },
             )
         self._broadcast(event, record, record.id)
 
@@ -242,12 +279,14 @@ class NotificationManager:
         summary: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        if not self.options.get("retain_content", True) and details:
-            details = {
-                key: value for key, value in details.items() if key not in {"title", "message"}
-            }
+        if details and not self.options.get("retain_content", True):
+            # Trigger attributes and provider errors can contain the message too.
+            summary_fields = ("phase", "occurrence", "runtime_reset")
+            details = {key: details[key] for key in summary_fields if key in details}
         self.store.add_history(
-            HistoryItem.create(record.id, event, summary, details, record.owner_id),
+            HistoryItem.create(
+                record.id, event, summary, runtime_snapshot(details), record.owner_id
+            ),
             days=int(self.options["history_retention_days"]),
             maximum=int(self.options["history_max_records"]),
         )
@@ -279,24 +318,59 @@ class NotificationManager:
     def can_access(self, record: NotificationRecord, user_id: str | None, is_admin: bool) -> bool:
         return is_admin or record.owner_id is None or record.owner_id == user_id
 
+    def _visible_history(
+        self, user_id: str | None, is_admin: bool, notification_id: str | None
+    ) -> list[HistoryItem]:
+        """Apply ownership before counting, finding cursors or exposing results."""
+        return [
+            item
+            for item in reversed(self.store.history)
+            if (not notification_id or item.notification_id == notification_id)
+            and (
+                is_admin
+                or item.owner_id == user_id
+                or (
+                    item.owner_id is None
+                    and (record := self.store.records.get(item.notification_id)) is not None
+                    and self.can_access(record, user_id, False)
+                )
+            )
+        ]
+
     def history_for_user(
         self, user_id: str | None, is_admin: bool, notification_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """Return retained history without losing ownership after deletion."""
-        items = self.store.history_for(notification_id)
-        if is_admin:
-            return items
-        accessible_records = {
-            record.id
-            for record in self.store.records.values()
-            if self.can_access(record, user_id, False)
-        }
+        """Return the full retained history for existing clients."""
         return [
-            item
-            for item in items
-            if item["owner_id"] == user_id
-            or (item["owner_id"] is None and item["notification_id"] in accessible_records)
+            item.as_dict() for item in self._visible_history(user_id, is_admin, notification_id)
         ]
+
+    def history_page_for_user(
+        self,
+        user_id: str,
+        is_admin: bool,
+        notification_id: str | None,
+        *,
+        limit: int,
+        before: str | None = None,
+        since: str | None = None,
+    ) -> dict[str, Any]:
+        """Page by stable event ID. A missing cursor resets to the latest page."""
+        rows = self._visible_history(user_id, is_admin, notification_id)
+        cursor = before or since
+        position = (
+            next((i for i, row in enumerate(rows) if row.id == cursor), None) if cursor else None
+        )
+        reset = cursor is not None and (position is None or bool(since and position > limit))
+        start = position + 1 if before and position is not None else 0
+        stop = position if since and position is not None and not reset else start + limit
+        page = rows[start:stop]
+        return {
+            "items": [item.as_dict() for item in page],
+            "total": len(rows),
+            "next_cursor": page[-1].id if page and stop < len(rows) else None,
+            "reset": reset,
+        }
 
     @staticmethod
     def _definition_is_semantic_change(
@@ -304,7 +378,6 @@ class NotificationManager:
     ) -> bool:
         semantic_fields = {
             "triggers",
-            "conditions",
             "repeat_policy",
             "max_notifications",
             "available_from",
@@ -316,7 +389,9 @@ class NotificationManager:
             "resolve_when",
             "clear_on_resolve",
         }
-        return any(old_definition.get(key) != new_definition.get(key) for key in semantic_fields)
+        return old_definition.get("conditions", []) != new_definition.get("conditions", []) or any(
+            old_definition.get(key) != new_definition.get(key) for key in semantic_fields
+        )
 
     @staticmethod
     def _completed_naturally(record: NotificationRecord) -> bool:
@@ -329,6 +404,19 @@ class NotificationManager:
             )
         )
 
+    def _cycle_finished(self, record: NotificationRecord) -> bool:
+        """The last slot can still need its resolution listener."""
+        return not record.active_occurrence and self._completed_naturally(record)
+
+    def _reconcile_progress(self, record: NotificationRecord) -> None:
+        """Preserve terminal cycles and an outstanding resolution across toggles."""
+        if self._cycle_finished(record):
+            record.enabled = record.paused = False
+            if record.status not in {"resolved", "expired", "error"}:
+                record.status = "disabled"
+        elif record.enabled and not record.paused and record.active_occurrence:
+            record.status = "active"
+
     @staticmethod
     def _reset_runtime_state(record: NotificationRecord) -> None:
         record.notification_count = 0
@@ -339,6 +427,7 @@ class NotificationManager:
         record.last_ignored_reason = None
         record.last_delivery = []
         record.active_occurrence = False
+        record.handled_expiry = None
 
     def list_records(
         self, user_id: str | None, is_admin: bool, query: str | None = None
@@ -378,12 +467,16 @@ class NotificationManager:
             exact = [r for r in available if r.semantic_key and r.semantic_key == reference]
         if not exact:
             exact = [r for r in available if r.name.casefold() == reference.casefold()]
-        if not exact and entity_hint:
-            exact = [
+        if len(exact) > 1 and entity_hint:
+            # A hint may disambiguate exact candidates, never substitute a
+            # different notification for a misspelled or stale reference.
+            narrowed = [
                 r
-                for r in available
+                for r in exact
                 if any(t.get("entity_id") == entity_hint for t in r.definition.get("triggers", []))
             ]
+            if narrowed:
+                exact = narrowed
         if not exact:
             raise NotFound(f"No conditional notification matches '{reference}'")
         if len(exact) > 1:
@@ -392,20 +485,104 @@ class NotificationManager:
             )
         return exact[0]
 
-    async def async_create(
+    async def _async_validate_definition_for_owner(
         self, definition: dict[str, Any], owner_id: str | None
     ) -> dict[str, Any]:
         normalized = validate_definition(definition)
         self._validate_templates(normalized)
+        return normalized
+
+    async def _async_prepare_runtime(
+        self, candidate: NotificationRecord, *, allow_current: bool = False
+    ) -> RuntimeSubscriptions | None:
+        """Optionally build observers without exposing an uncommitted revision."""
+        return None
+
+    async def _async_replace_record(
+        self, record: NotificationRecord, candidate: NotificationRecord
+    ) -> RuntimeSubscriptions | None:
+        """Publish the new revision only after all fallible attachments succeed."""
+        candidate.updated_at = utc_iso()
+        candidate.revision = record.revision + 1
+        self._reconcile_progress(candidate)
+        runtime = await self._async_prepare_runtime(candidate)
+        # Keep the live object's identity, and the candidate definitions used as
+        # keys by native condition checkers. No suspension during the handover.
+        for field in fields(record):
+            setattr(record, field.name, getattr(candidate, field.name))
+        if old := self._runtimes.pop(record.id, None):
+            old.cancel()
+        if runtime is not None:
+            self._runtimes[record.id] = runtime
+        return runtime
+
+    async def _async_save_published(self) -> asyncio.CancelledError | None:
+        """Defer caller cancellation until a published mutation is operational.
+
+        Once the live record has changed, HA may already have written it. The
+        caller still needs to leave the mutation lock, install the timers or
+        complete deletion, and notify subscribers before propagating cancellation.
+        """
+        try:
+            await self.store.async_save()
+        except asyncio.CancelledError as err:
+            if self._is_shutting_down():
+                raise
+            return err
+        return None
+
+    def _change_result(
+        self, event: str, record: NotificationRecord, cancelled: asyncio.CancelledError | None
+    ) -> dict[str, Any]:
+        self._event(event, record)
+        if cancelled is not None:
+            raise cancelled
+        return record.public_dict(dt_util.now())
+
+    async def _async_finish_change(
+        self,
+        record: NotificationRecord,
+        runtime: RuntimeSubscriptions | None,
+        *,
+        allow_current: bool = False,
+    ) -> None:
+        """Evaluate windows and current states outside the record's mutation lock."""
+        if runtime is None:
+            if allow_current:
+                await self.async_rebuild(record, allow_current=True)
+            else:
+                await self.async_rebuild(record)
+            return
+        if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
+            return
+        if not await self._async_setup_window(record, runtime):
+            return
+        if record.definition.get("resolve_when"):
+            await self._async_resolve_if_current(record)
+        if (
+            allow_current
+            and self._runtimes.get(record.id) is runtime
+            and record.definition.get("match_current_state")
+        ):
+            await self._async_match_current(record)
+
+    async def async_create(
+        self, definition: dict[str, Any], owner_id: str | None
+    ) -> dict[str, Any]:
+        normalized = await self._async_validate_definition_for_owner(definition, owner_id)
+        validate_service_targets(normalized)
         record = NotificationRecord.create(normalized, owner_id)
         record.enabled = bool(normalized.pop("enabled", True))
         if not record.enabled:
             record.status = "disabled"
+        runtime = await self._async_prepare_runtime(record, allow_current=True)
+        if runtime is not None:
+            self._runtimes[record.id] = runtime
         self.store.records[record.id] = record
         self._add_history(record, "created", "Conditional notification created")
-        await self.store.async_save()
+        cancelled = await self._async_save_published()
         try:
-            await self.async_rebuild(record, allow_current=True)
+            await self._async_finish_change(record, runtime, allow_current=True)
         except Exception:
             if runtime := self._runtimes.pop(record.id, None):
                 runtime.cancel()
@@ -417,8 +594,7 @@ class NotificationManager:
             ]
             await self.store.async_save()
             raise
-        self._event("created", record)
-        return record.public_dict(dt_util.now())
+        return self._change_result("created", record, cancelled)
 
     async def async_update(
         self,
@@ -432,33 +608,72 @@ class NotificationManager:
             self._require_expected_revision(record, expected_revision)
             self._ensure_not_delivering(record.id)
             merged = deepcopy(record.definition)
-            merged.update(changes)
+            # Omission remains a patch. Explicit null clears optional values,
+            # including optional message templates that otherwise require strings.
+            removable = {
+                "description",
+                "semantic_key",
+                "cooldown",
+                "debounce",
+                "expires_at",
+                "available_from",
+                "active_window",
+                "resolve_when",
+                "expiry_message",
+                "expiry_title",
+                "resolved_message",
+                "resolved_title",
+                "match_current_state",
+                "clear_on_resolve",
+                "match_window",
+                "max_notifications",
+            }
+            for key, value in changes.items():
+                if key in removable and value is None:
+                    merged.pop(key, None)
+                else:
+                    merged[key] = value
             merged["name"] = changes.get("name", record.name)
-            normalized = validate_definition(merged)
-            self._validate_templates(normalized)
+            normalized = await self._async_validate_definition_for_owner(merged, record.owner_id)
+            validate_service_targets(normalized, record.definition)
             requested_enabled = bool(normalized.pop("enabled", record.enabled))
             semantic_change = self._definition_is_semantic_change(record.definition, normalized)
             naturally_completed = self._completed_naturally(record)
             previous_status = record.status
             abandoned_active_occurrence = semantic_change and record.active_occurrence
-            record.revision += 1
-            record.definition = normalized
-            record.name = normalized["name"]
-            record.semantic_key = normalized.get("semantic_key")
-            record.description = normalized.get("description")
-            if "enabled" in changes:
-                record.enabled = requested_enabled
+            candidate = replace(
+                record,
+                definition=normalized,
+                name=normalized["name"],
+                semantic_key=normalized.get("semantic_key"),
+                description=normalized.get("description"),
+            )
+            change_enabled = "enabled" in changes and (
+                semantic_change or not self._cycle_finished(record)
+            )
+            if change_enabled:
+                candidate.enabled = requested_enabled
             elif semantic_change and (
                 naturally_completed or previous_status in {"expired", "error"}
             ):
-                record.enabled = True
+                candidate.enabled = True
             if semantic_change:
-                self._reset_runtime_state(record)
-            record.updated_at = utc_iso()
-            if semantic_change or "enabled" in changes:
-                record.status = (
-                    "paused" if record.paused else ("watching" if record.enabled else "disabled")
+                self._reset_runtime_state(candidate)
+            if semantic_change or change_enabled:
+                candidate.status = (
+                    "paused"
+                    if candidate.paused
+                    else ("watching" if candidate.enabled else "disabled")
                 )
+            if record.handled_expiry and parse_datetime(record.handled_expiry) == parse_datetime(
+                normalized.get("expires_at")
+            ):
+                # Changing another field cannot replay an already consumed deadline.
+                candidate.handled_expiry = record.handled_expiry
+                candidate.status = "expired"
+                candidate.enabled = False
+                candidate.paused = False
+            runtime = await self._async_replace_record(record, candidate)
             self._add_history(
                 record,
                 "updated",
@@ -467,12 +682,11 @@ class NotificationManager:
                 else "Definition updated",
                 {"runtime_reset": semantic_change},
             )
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
         if abandoned_active_occurrence:
             async_clear(self.hass, record.id)
-        await self.async_rebuild(record)
-        self._event("updated", record)
-        return record.public_dict(dt_util.now())
+        await self._async_finish_change(record, runtime)
+        return self._change_result("updated", record, cancelled)
 
     async def async_duplicate(
         self, record: NotificationRecord, owner_id: str | None, name: str | None = None
@@ -493,7 +707,7 @@ class NotificationManager:
             self.store.records.pop(record.id, None)
             delivery_tasks = self._clear_delivery_state(record.id)
             self._add_history(record, "deleted", "Conditional notification deleted")
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
         for task in delivery_tasks:
             task.cancel()
         async_clear(self.hass, record.id)
@@ -501,36 +715,44 @@ class NotificationManager:
             f"{DOMAIN}_deleted", {"notification_id": record.id, "name": record.name}
         )
         self._broadcast("deleted", record, record.id)
+        if cancelled is not None:
+            raise cancelled
         return {"id": record.id, "deleted": True}
 
     async def async_set_paused(self, record: NotificationRecord, paused: bool) -> dict[str, Any]:
         async with self._lock(record.id):
             self._require_current_record(record)
             self._ensure_not_delivering(record.id)
-            record.paused = paused
-            record.status = "paused" if paused else ("watching" if record.enabled else "disabled")
-            record.updated_at = utc_iso()
-            record.revision += 1
+            if record.status == "expired" or self._cycle_finished(record):
+                return record.public_dict(dt_util.now())
+            candidate = replace(record, paused=paused)
+            candidate.status = (
+                "paused" if paused else ("watching" if candidate.enabled else "disabled")
+            )
+            runtime = await self._async_replace_record(record, candidate)
             event = "paused" if paused else "resumed"
             self._add_history(record, event, f"Conditional notification {event}")
-            await self.store.async_save()
-        await self.async_rebuild(record)
-        self._event(event, record)
-        return record.public_dict(dt_util.now())
+            cancelled = await self._async_save_published()
+        await self._async_finish_change(record, runtime)
+        return self._change_result(event, record, cancelled)
 
     async def async_set_enabled(self, record: NotificationRecord, enabled: bool) -> dict[str, Any]:
         async with self._lock(record.id):
             self._require_current_record(record)
             self._ensure_not_delivering(record.id)
-            record.enabled = enabled
-            record.status = "paused" if record.paused else ("watching" if enabled else "disabled")
-            record.updated_at = utc_iso()
-            record.revision += 1
+            if record.status == "expired" or self._cycle_finished(record):
+                return record.public_dict(dt_util.now())
+            candidate = replace(record, enabled=enabled)
+            if enabled and record.status == "error":
+                candidate.last_ignored_reason = None
+            candidate.status = (
+                "paused" if candidate.paused else ("watching" if enabled else "disabled")
+            )
+            runtime = await self._async_replace_record(record, candidate)
             self._add_history(record, "updated", "Enabled" if enabled else "Disabled")
-            await self.store.async_save()
-        await self.async_rebuild(record)
-        self._event("updated", record)
-        return record.public_dict(dt_util.now())
+            cancelled = await self._async_save_published()
+        await self._async_finish_change(record, runtime)
+        return self._change_result("updated", record, cancelled)
 
     def _seed_current_duration(
         self,
@@ -577,12 +799,8 @@ class NotificationManager:
                 )
 
         else:
-            raw = state_value(state, attribute)
-            try:
-                value = float(raw)
-            except (TypeError, ValueError):
-                return
-            if not math.isfinite(value) or not numeric_matches(value, definition):
+            value = numeric_value(state, attribute)
+            if not numeric_matches(value, definition):
                 return
             context = {
                 "type": "numeric_state",
@@ -598,12 +816,7 @@ class NotificationManager:
             }
 
             def still_matches(current: Any) -> bool:
-                raw_value = state_value(current, attribute)
-                try:
-                    current_value = float(raw_value)
-                except (TypeError, ValueError):
-                    return False
-                return math.isfinite(current_value) and numeric_matches(current_value, definition)
+                return numeric_matches(numeric_value(current, attribute), definition)
 
         runtime.guard_duration(index, entity_id, still_matches)
 
@@ -632,6 +845,12 @@ class NotificationManager:
 
         now = dt_util.now()
         expires = parse_datetime(record.definition.get("expires_at"))
+        if record.expiry_handled():
+            record.enabled = record.paused = record.active_occurrence = False
+            record.status = "expired"
+            self._runtimes.pop(record.id, None)
+            runtime.cancel()
+            return False
         if expires:
             delay = (expires - now).total_seconds()
             if delay <= 0:
@@ -659,13 +878,45 @@ class NotificationManager:
             @callback
             def start_watching(_: datetime) -> None:
                 if is_current():
-                    self._schedule_task(self.async_rebuild(record))
+                    self._schedule_task(self._async_start_watching(record, runtime))
 
             runtime.add(
                 async_call_later(self.hass, (available - now).total_seconds(), start_watching)
             )
             return False
         return True
+
+    async def _async_start_watching(
+        self, record: NotificationRecord, runtime: RuntimeSubscriptions
+    ) -> None:
+        """A scheduled start has no caller to report an attachment error to."""
+        if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
+            return
+        try:
+            await self.async_rebuild(record)
+        except Exception:
+            _LOGGER.exception("Cannot start scheduled notification %s", record.id)
+            async with self._lock(record.id):
+                if (
+                    self._is_shutting_down()
+                    or self.store.records.get(record.id) is not record
+                    or record.revision != runtime.revision
+                ):
+                    return
+                if failed := self._runtimes.pop(record.id, None):
+                    failed.cancel()
+                record.enabled = False
+                record.status = "error"
+                record.updated_at = utc_iso()
+                record.last_ignored_reason = (
+                    "Scheduled start failed. Check the triggers and owner permissions."
+                )
+                self._add_history(record, "error", record.last_ignored_reason)
+                await self.store.async_save()
+            self._broadcast("error", record, record.id)
+        else:
+            if self._revision_live(record, runtime.revision):
+                self._broadcast("updated", record, record.id)
 
     async def async_rebuild(
         self,
@@ -720,9 +971,13 @@ class NotificationManager:
         if allow_current and record.definition.get("match_current_state"):
             await self._async_match_current(record)
 
+    def _resolution_projection(self, record: NotificationRecord) -> dict[str, Any] | None:
+        """Return the state predicate we can safely recheck for a resolution."""
+        return record.definition.get("resolve_when")
+
     def _current_resolution_context(self, record: NotificationRecord) -> dict[str, Any] | None:
         """Describe a currently satisfied transition-like resolution conservatively."""
-        definition = record.definition.get("resolve_when")
+        definition = self._resolution_projection(record)
         if not definition or not record.active_occurrence:
             return None
         if definition.get("type") not in {"state", "numeric_state", "zone"}:
@@ -751,16 +1006,11 @@ class NotificationManager:
                 actual is not None and not is_unknown_state(actual) and actual == definition["to"]
             )
         elif kind == "numeric_state":
-            raw = state_value(current, definition.get("attribute"))
-            try:
-                actual = float(raw)
-            except (TypeError, ValueError):
-                actual = None
-            if actual is not None and not math.isfinite(actual):
-                actual = None
+            actual = numeric_value(current, definition.get("attribute"))
             matched = numeric_matches(actual, definition)
         else:
-            if self.hass.states.get(definition["zone_entity_id"]) is None:
+            zone = self.hass.states.get(definition["zone_entity_id"])
+            if zone is None:
                 return None
             try:
                 inside = zone_matches(
@@ -774,13 +1024,32 @@ class NotificationManager:
             actual = current.state
         if not matched:
             return None
-        return {
+        context = {
             "type": kind,
+            "trigger_index": len(record.definition["triggers"]),
             "entity_id": entity_id,
+            "friendly_name": current.attributes.get("friendly_name", entity_id),
             "current_value": actual,
             "matched_current_resolution": True,
             "timestamp": dt_util.now().isoformat(),
         }
+        if kind == "state":
+            context.update(from_state=None, to_state=actual, attribute=definition.get("attribute"))
+        elif kind == "numeric_state":
+            context.update(
+                previous_value=None,
+                value=actual,
+                above=definition.get("above"),
+                below=definition.get("below"),
+                attribute=definition.get("attribute"),
+            )
+        else:
+            context.update(
+                zone_entity_id=definition["zone_entity_id"],
+                zone=zone.attributes.get("friendly_name", definition["zone_entity_id"]),
+                event=definition["event"],
+            )
+        return context
 
     async def _async_resolve_if_current(self, record: NotificationRecord) -> None:
         if context := self._current_resolution_context(record):
@@ -822,47 +1091,28 @@ class NotificationManager:
         await self.store.async_save()
         self._broadcast("ignored", record, record.id)
 
-    async def _async_rollback_cancelled_delivery(
-        self,
-        record_id: str,
-        revision: int,
-        accepted_at: str,
-        completed: bool,
-    ) -> None:
-        async with self._lock(record_id):
-            current = self.store.records.get(record_id)
-            if (
-                current is None
-                or current.revision != revision
-                or current.last_accepted_at != accepted_at
-            ):
-                return
-            current.notification_count = max(0, current.notification_count - 1)
-            current.last_accepted_at = None
-            current.active_occurrence = False
-            if completed:
-                current.enabled = True
-            current.status = (
-                "paused" if current.paused else ("watching" if current.enabled else "disabled")
-            )
-            await self.store.async_save()
+    def _release_reservations(
+        self, key: tuple[str, int], group: DeliveryReservations
+    ) -> dict[str, Any] | None:
+        if group.pending or self._delivery_store().get(key) is not group:
+            return None
+        self._delivery_store().pop(key)
+        return self._pending_resolution_store().pop(key, None)
 
     async def _async_trigger(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
-        if self._is_shutting_down():
+        record = self.store.records.get(record_id)
+        if record is None or not self._revision_live(record, revision):
             return
-        delivery_key: tuple[str, int, str] | None = None
-        accepted_at: str | None = None
-        completed = False
+        delivery_key = (record_id, revision)
+        group: DeliveryReservations | None = None
+        sequence = 0
+        delivered = False
+        interrupted = False
+        results: list[dict[str, Any]] | None = None
         pending_resolution: dict[str, Any] | None = None
         try:
             async with self._lock(record_id):
-                record = self.store.records.get(record_id)
-                if (
-                    record is None
-                    or record.revision != revision
-                    or not record.enabled
-                    or record.paused
-                ):
+                if not self._revision_live(record, revision) or not record.enabled or record.paused:
                     return
                 now = dt_util.now()
                 if not record.is_temporally_active(now) or record.status in {
@@ -877,25 +1127,27 @@ class NotificationManager:
                         record, "Waiting for the active occurrence to resolve"
                     )
                     return
-                if record.definition["repeat_policy"] == "limited" and record.remaining() == 0:
+                if self._completed_naturally(record):
+                    return
+                if not self._lifecycle_events.accept(record_id, trigger):
                     return
                 debounce = duration_seconds(record.definition.get("debounce"))
                 last_trigger_at = parse_datetime(record.last_trigger_at)
                 if (
                     debounce
                     and last_trigger_at
-                    and now < last_trigger_at + timedelta(seconds=debounce)
+                    and now - last_trigger_at < timedelta(seconds=debounce)
                 ):
                     await self._async_persist_ignored(record, "Ignored by debounce")
                     return
                 record.last_trigger_at = now.isoformat()
-                record.last_trigger = trigger
+                record.last_trigger = runtime_snapshot(trigger)
                 cooldown = duration_seconds(record.definition.get("cooldown"))
                 last_accepted_at = parse_datetime(record.last_accepted_at)
                 if (
                     cooldown
                     and last_accepted_at
-                    and now < last_accepted_at + timedelta(seconds=cooldown)
+                    and now - last_accepted_at < timedelta(seconds=cooldown)
                 ):
                     await self._async_persist_ignored(record, "Cooldown is still active")
                     return
@@ -913,12 +1165,16 @@ class NotificationManager:
                     await self.store.async_save()
                     self._broadcast("ignored", record, record.id)
                     return
-                accepted_at = now.isoformat()
-                record.last_accepted_at = accepted_at
+                group = self._delivery_store().setdefault(
+                    delivery_key, DeliveryReservations(record.last_accepted_at)
+                )
+                sequence = group.reserve(record, now.isoformat())
                 record.qualifying_match_seen = True
-                record.notification_count += 1
                 record.last_ignored_reason = None
-                record.active_occurrence = bool(record.definition.get("resolve_when"))
+                runtime = self._runtimes.get(record.id)
+                record.active_occurrence = bool(record.definition.get("resolve_when")) and (
+                    runtime is None or runtime.resolution_enabled
+                )
                 record.status = "active" if record.active_occurrence else "triggered"
                 policy = record.definition["repeat_policy"]
                 completed = policy == "once" or (policy == "limited" and record.remaining() == 0)
@@ -932,23 +1188,34 @@ class NotificationManager:
                     f"Qualifying occurrence {occurrence}",
                     {"trigger": trigger, "conditions": condition_results, "occurrence": occurrence},
                 )
-                delivery_key = (record_id, revision, accepted_at)
-                self._delivery_store().add(delivery_key)
-                task = asyncio.current_task()
-                if task is not None:
-                    self._delivery_task_store()[delivery_key] = task
                 # Reserve the occurrence durably before provider side effects. A total
                 # delivery/template failure rolls the count and completion state back.
-                await self.store.async_save()
+                if await self.store.async_save() is False:
+                    summary = "Notification skipped because the occurrence could not be saved"
+                    results = [{"channel": "storage", "success": False, "error": summary}]
+                    group.settle(record, sequence, keep=False, results=results)
+                    self._release_reservations(delivery_key, group)
+                    self._add_history(
+                        record, "delivery_failed", summary, {"occurrence": occurrence}
+                    )
+                    # Replace any queued snapshot that included the failed reservation.
+                    await self.store.async_save()
+                    self._broadcast("delivery_failed", record, record_id)
+                    return
             try:
                 title = await async_render(self.hass, record.definition["title"], trigger, record)
                 message = await async_render(
                     self.hass, record.definition["message"], trigger, record
                 )
+                if not await self._async_authorize_occurrence(record, revision):
+                    return
+                # If an unexpected provider exception escapes, dispatch is uncertain.
+                interrupted = True
                 results = await async_deliver(
                     self.hass, record, title, message, self.options["delivery"]
                 )
                 delivered = any(r["success"] for r in results)
+                interrupted = False
                 event = "notification_sent" if delivered else "delivery_failed"
                 summary = (
                     "Notification delivery completed"
@@ -976,71 +1243,121 @@ class NotificationManager:
                 current = self.store.records.get(record_id)
                 if not current or current.revision != revision:
                     return
-                current.last_delivery = results
-                if not delivered:
-                    current.notification_count = max(0, current.notification_count - 1)
-                    if current.last_accepted_at == accepted_at:
-                        current.last_accepted_at = None
-                    if current.active_occurrence:
-                        current.active_occurrence = False
-                    if completed:
-                        current.enabled = True
-                    current.status = (
-                        "paused"
-                        if current.paused
-                        else ("watching" if current.enabled else "disabled")
-                    )
-                elif not current.active_occurrence and current.enabled:
-                    current.status = "watching"
+                group.settle(current, sequence, keep=delivered, results=results)
+                pending_resolution = self._release_reservations(delivery_key, group)
                 self._add_history(current, event, summary, details)
-                if delivery_key is not None:
-                    self._delivery_store().discard(delivery_key)
-                    pending_resolution = self._pending_resolution_store().pop(delivery_key, None)
-                    self._delivery_task_store().pop(delivery_key, None)
                 await self.store.async_save()
             if delivered:
-                if pending_resolution is not None and self._resolution_is_transient(current):
+                if pending_resolution is not None and self._can_apply_pending_resolution(
+                    current, pending_resolution
+                ):
                     await self._async_resolve(record_id, revision, pending_resolution)
                 else:
                     await self._async_resolve_if_current(current)
             if self._is_shutting_down():
                 return
-            await self.async_rebuild(current)
+            # Rebuilding an unchanged watch would cancel independent duration
+            # timers and partial matches already collected for the next cycle.
+            if (
+                not current.enabled
+                and current.revision == revision
+                and current.status == "disabled"
+                and delivery_key not in self._delivery_store()
+                and self.store.records.get(record_id) is current
+            ):
+                await self.async_rebuild(current)
             latest = self.store.records.get(record_id)
             if latest is current and latest.revision == revision:
-                self._event("triggered", latest)
-        except asyncio.CancelledError:
-            if accepted_at is not None:
-                await self._async_rollback_cancelled_delivery(
-                    record_id, revision, accepted_at, completed
-                )
+                if delivered:
+                    self._event("triggered", latest, trigger)
+                else:
+                    self._broadcast(event, latest, record_id)
+        except asyncio.CancelledError as err:
+            interrupted = isinstance(err, DeliveryInterrupted)
             raise
         finally:
-            if delivery_key is not None:
-                self._delivery_store().discard(delivery_key)
-                self._pending_resolution_store().pop(delivery_key, None)
-                self._delivery_task_store().pop(delivery_key, None)
+            if group is not None:
+                try:
+                    if sequence in group.pending:
+                        await self._async_finish_interrupted(
+                            record, delivery_key, group, sequence, delivered, interrupted, results
+                        )
+                finally:
+                    group.pending.pop(sequence, None)
+                    self._release_reservations(delivery_key, group)
 
-    def _resolution_is_transient(self, record: NotificationRecord) -> bool:
-        return record.definition.get("resolve_when", {}).get("type") in {"event", "named"}
+    async def _async_finish_interrupted(
+        self,
+        record: NotificationRecord,
+        key: tuple[str, int],
+        group: DeliveryReservations,
+        sequence: int,
+        delivered: bool,
+        interrupted: bool,
+        results: list[dict[str, Any]] | None,
+    ) -> None:
+        """Settle a cancellation or a permission stop without reviving the watch."""
+        async with self._lock(record.id):
+            if (
+                self.store.records.get(record.id) is not record
+                or self._delivery_store().get(key) is not group
+            ):
+                return
+            stopped = record.revision != key[1]
+            if stopped and record.status != "error":
+                return
+            group.settle(
+                record,
+                sequence,
+                keep=delivered or interrupted,
+                results=None if stopped else results,
+            )
+            if interrupted:
+                self._add_history(
+                    record,
+                    "delivery_interrupted",
+                    "Delivery interrupted after dispatch. The reserved occurrence was retained.",
+                )
+            elif delivered:
+                self._add_history(record, "notification_sent", "Notification delivery completed")
+            await self.store.async_save()
+            if stopped:
+                self._broadcast("error", record, record.id)
+
+    def _can_apply_pending_resolution(
+        self, record: NotificationRecord, trigger: dict[str, Any]
+    ) -> bool:
+        """Retain a real transition and its variables while its proof is still valid."""
+        definition = self._resolution_projection(record)
+        if (
+            definition is None
+            or definition.get("type") in {"event", "named"}
+            or (definition.get("type") == "state" and "to" not in definition)
+        ):
+            return True
+        when = parse_datetime(trigger.get("timestamp"))
+        state = self.hass.states.get(definition["entity_id"])
+        # If it changed while a provider was busy, evaluate the new state
+        # from scratch, including any required continuous duration.
+        return (
+            when is not None
+            and state is not None
+            and state.last_updated <= when
+            and self._resolution_context_for_state(record, definition, state) is not None
+        )
 
     async def _async_resolve(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
-        if self._is_shutting_down():
+        record = self.store.records.get(record_id)
+        if record is None or not self._revision_live(record, revision):
             return
         async with self._lock(record_id):
-            record = self.store.records.get(record_id)
-            if record is None or record.revision != revision or not record.active_occurrence:
+            if not self._revision_live(record, revision) or not record.active_occurrence:
                 return
-            inflight = next(
-                (
-                    key
-                    for key in self._delivery_store()
-                    if key[0] == record_id and key[1] == revision
-                ),
-                None,
-            )
-            if inflight is not None:
+            inflight = (record_id, revision)
+            if inflight in self._delivery_store():
                 self._pending_resolution_store()[inflight] = deepcopy(trigger)
+                return
+            if not self._lifecycle_events.accept(record_id, trigger):
                 return
             record.active_occurrence = False
             policy = record.definition["repeat_policy"]
@@ -1050,10 +1367,17 @@ class NotificationManager:
             self._add_history(
                 record, "resolved", "Active occurrence resolved", {"trigger": trigger}
             )
-            await self.store.async_save()
+            saved = await self.store.async_save()
+            if saved is False and record.definition.get("resolved_message"):
+                self._add_history(
+                    record,
+                    "delivery_failed",
+                    "Resolution message skipped because the change could not be saved",
+                    {"phase": "resolution"},
+                )
         if record.definition.get("clear_on_resolve", True):
             async_clear(self.hass, record.id)
-        if source := record.definition.get("resolved_message"):
+        if saved is not False and (source := record.definition.get("resolved_message")):
             try:
                 title = await async_render(
                     self.hass,
@@ -1062,6 +1386,11 @@ class NotificationManager:
                     record,
                 )
                 message = await async_render(self.hass, source, trigger, record)
+                if (
+                    not await self._async_authorize_occurrence(record, revision)
+                    or record.active_occurrence
+                ):
+                    return
                 results = await async_deliver(
                     self.hass,
                     record,
@@ -1071,11 +1400,10 @@ class NotificationManager:
                 )
                 if not any(result["success"] for result in results):
                     async with self._lock(record_id):
-                        current = self.store.records.get(record_id)
-                        if not current or current.revision != revision:
+                        if not self._revision_live(record, revision):
                             return
                         self._add_history(
-                            current,
+                            record,
                             "delivery_failed",
                             "All resolution delivery channels failed",
                             {"phase": "resolution", "delivery": results},
@@ -1083,11 +1411,10 @@ class NotificationManager:
                         await self.store.async_save()
             except (TemplateError, TypeError, ValueError) as err:
                 async with self._lock(record_id):
-                    current = self.store.records.get(record_id)
-                    if not current or current.revision != revision:
+                    if not self._revision_live(record, revision):
                         return
                     self._add_history(
-                        current,
+                        record,
                         "template_error",
                         "Resolution template could not be rendered",
                         {"phase": "resolution", "error": str(err)[:300]},
@@ -1098,27 +1425,53 @@ class NotificationManager:
         current = self.store.records.get(record_id)
         if not current or current.revision != revision:
             return
-        await self.async_rebuild(current)
+        if not current.enabled:
+            await self.async_rebuild(current)
         latest = self.store.records.get(record_id)
         if latest is current and latest.revision == revision:
-            self._event("resolved", latest)
+            self._event(
+                "resolved",
+                latest,
+                trigger if trigger.get("type") == "event" else latest.last_trigger,
+            )
 
     async def _async_expire(self, record_id: str, revision: int) -> None:
-        if self._is_shutting_down():
+        record = self.store.records.get(record_id)
+        if record is None or not self._revision_live(record, revision):
+            return
+        if (
+            record.definition.get("notify_on_expiry")
+            and not record.qualifying_match_seen
+            and not record.expiry_handled()
+            and not await self._async_authorize_occurrence(record, revision)
+        ):
             return
         should_notify = False
         async with self._lock(record_id):
-            record = self.store.records.get(record_id)
-            if record is None or record.revision != revision or record.status == "expired":
+            if (
+                not self._revision_live(record, revision)
+                or record.status == "expired"
+                or record.expiry_handled()
+            ):
                 return
             should_notify = (
                 bool(record.definition.get("notify_on_expiry")) and not record.qualifying_match_seen
             )
             record.status = "expired"
             record.enabled = False
+            record.active_occurrence = False
+            record.paused = False
+            record.handled_expiry = record.definition.get("expires_at")
             record.updated_at = utc_iso()
             self._add_history(record, "expired", "Observation window expired")
-            await self.store.async_save()
+            if await self.store.async_save() is False and should_notify:
+                should_notify = False
+                self._add_history(
+                    record,
+                    "delivery_failed",
+                    "Expiry message skipped because the change could not be saved",
+                    {"phase": "expiry"},
+                )
             if runtime := self._runtimes.pop(record.id, None):
                 runtime.cancel()
         if should_notify:
@@ -1136,16 +1489,17 @@ class NotificationManager:
                     trigger,
                     record,
                 )
+                if not await self._async_authorize_occurrence(record, revision):
+                    return
                 results = await async_deliver(
                     self.hass, record, title, message, self.options["delivery"]
                 )
                 async with self._lock(record_id):
-                    current = self.store.records.get(record_id)
-                    if not current or current.revision != revision or current.status != "expired":
+                    if not self._revision_live(record, revision) or record.status != "expired":
                         return
                     success = any(result["success"] for result in results)
                     self._add_history(
-                        current,
+                        record,
                         "expiry_notification" if success else "delivery_failed",
                         "No-event expiry notification sent"
                         if success
@@ -1155,11 +1509,10 @@ class NotificationManager:
                     await self.store.async_save()
             except (TemplateError, TypeError, ValueError) as err:
                 async with self._lock(record_id):
-                    current = self.store.records.get(record_id)
-                    if not current or current.revision != revision or current.status != "expired":
+                    if not self._revision_live(record, revision) or record.status != "expired":
                         return
                     self._add_history(
-                        current,
+                        record,
                         "template_error",
                         "Expiry template failed",
                         {"error": str(err)[:300]},
@@ -1173,13 +1526,17 @@ class NotificationManager:
 
     async def async_test(self, record: NotificationRecord) -> dict[str, Any]:
         self._require_current_record(record)
-        trigger = record.last_trigger or {
-            "type": "test",
-            "friendly_name": "Test trigger",
-            "timestamp": dt_util.now().isoformat(),
-        }
+        revision = record.revision
+        sample = not record.last_trigger
+        trigger = record.last_trigger or preview_trigger(self.hass, record.definition)
         title = await async_render(self.hass, record.definition["title"], trigger, record)
         message = await async_render(self.hass, record.definition["message"], trigger, record)
+        self._require_current_record(record)
+        self._require_expected_revision(record, revision)
+        if not await self._async_authorize_occurrence(record, revision):
+            raise DefinitionError(
+                "owner_id", "owner no longer has permission to observe this definition"
+            )
         results = await async_deliver(
             self.hass,
             record,
@@ -1191,6 +1548,7 @@ class NotificationManager:
         return {
             "id": record.id,
             "test": True,
+            "sample": sample,
             "title": title,
             "message": message,
             "delivery": results,
@@ -1210,13 +1568,36 @@ class NotificationManager:
         current = self.store.records.get(record.id)
         return current.public_dict(dt_util.now()) if current else {"id": record.id, "deleted": True}
 
-    async def async_clear_history(self, notification_id: str | None = None) -> dict[str, Any]:
+    async def async_clear_history(
+        self, notification_id: str | None = None, *, clear_snapshots: bool = False
+    ) -> dict[str, Any]:
+        self.require_available()
         before = len(self.store.history)
-        if notification_id:
+        if notification_id is not None and not notification_id.strip():
+            raise DefinitionError("notification_id", "cannot be blank")
+        if clear_snapshots:
+            targets = [
+                record
+                for record in self.store.records.values()
+                if notification_id is None or notification_id == record.id
+            ]
+            for record in targets:
+                self._ensure_not_delivering(record.id)
+                if self._lock(record.id).locked():
+                    raise RevisionConflict("A watch is being updated. Try again when it finishes.")
+            for record in targets:
+                record.last_trigger = None
+                record.last_delivery = []
+        if notification_id is not None:
             self.store.history = [
                 item for item in self.store.history if item.notification_id != notification_id
             ]
         else:
             self.store.history.clear()
+        removed = before - len(self.store.history)
         await self.store.async_save()
-        return {"removed": before - len(self.store.history)}
+        if clear_snapshots:
+            self.broadcast_reload()
+        elif removed:
+            self._broadcast("history_cleared", None, "")
+        return {"removed": removed}
