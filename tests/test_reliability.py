@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from custom_components import conditional_notifications as integration
+from custom_components.conditional_notifications import delivery
 from custom_components.conditional_notifications import manager as core
 from custom_components.conditional_notifications.const import DOMAIN
 from custom_components.conditional_notifications.llm import ActionTool
+from custom_components.conditional_notifications.models import NotificationRecord
 from custom_components.conditional_notifications.optimized_manager import (
     LifecycleNotificationManager,
 )
@@ -478,3 +480,337 @@ async def test_successful_edit_detaches_old_revision_only(manager):
     await manager.hass.async_block_till_done()
     assert record.notification_count == 1
     assert manager._runtimes[record.id].revision == record.revision == 2
+
+
+async def test_only_one_expiry_per_cycle(manager):
+    record = await create(
+        manager, expires_at=(dt_util.now() - timedelta(days=1)).isoformat(), notify_on_expiry=True
+    )
+    assert core.async_deliver.await_count == 1
+    await manager.async_set_enabled(record, False)
+    assert core.async_deliver.await_count == 1
+
+
+async def test_template_math_failure_rolls_back_once(manager):
+    ordinary_user(manager)
+    record = await create(manager, "owner", message="{{ 1 / 0 }}", repeat_policy="once")
+    await manager.async_trigger_now(record)
+    assert record.notification_count == 0 and record.enabled
+    assert manager.store.history[-1].event == "template_error"
+    assert not core.async_deliver.called
+
+
+@pytest.mark.parametrize("key", ["type", "trigger"])
+async def test_event_cannot_consume_its_own_repeat_budget(manager, key):
+    # Always bounded. Do not remove the limit in this test.
+    record = await create(
+        manager,
+        triggers=[{key: "event", "event_type": f"{DOMAIN}_triggered"}],
+        repeat_policy="limited",
+        max_notifications=3,
+    )
+    await manager.async_trigger_now(record)
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1
+
+
+async def test_slow_failure_cannot_strand_limited_watch(manager, monkeypatch):
+    record = await create(manager, repeat_policy="limited", max_notifications=2)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def deliver(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return [{"channel": "first", "success": False}]
+        return OK
+
+    monkeypatch.setattr(core, "async_deliver", deliver)
+    first = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    second = asyncio.create_task(manager.async_trigger_now(record))
+    try:
+        # A future implementation could serialize sends. Give it a bounded wait.
+        await asyncio.wait([second], timeout=1)
+    finally:
+        release.set()
+        await asyncio.gather(first, second)
+    assert record.enabled and record.remaining() == 1
+    assert record.last_delivery == OK
+    assert manager._runtimes[record.id].ready
+    await manager.hass.services.async_call(
+        DOMAIN, "fire_named_trigger", {"trigger_id": "review"}, blocking=True
+    )
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 2 and not record.enabled
+
+
+async def test_shutdown_after_success_keeps_reservation(manager, monkeypatch):
+    record = await create(manager, repeat_policy="once")
+    save = manager.store.async_save
+    called = asyncio.Event()
+
+    async def block_once():
+        if manager.store.history[-1].event == "notification_sent" and not called.is_set():
+            called.set()
+            await asyncio.Event().wait()
+        await save()
+
+    monkeypatch.setattr(manager.store, "async_save", block_once)
+    manager._schedule_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(called.wait(), 3)
+    await asyncio.wait_for(manager.async_shutdown(), 3)
+    assert core.async_deliver.await_count == 1
+    saved = on_disk(manager)[0]
+    assert (saved["notification_count"], saved["enabled"]) == (1, False)
+
+
+@pytest.mark.parametrize("first_success", [True, False])
+@pytest.mark.parametrize("second_success", [True, False])
+@pytest.mark.parametrize("first_finishes_last", [False, True])
+async def test_settlement_order_with_same_timestamp(
+    manager, monkeypatch, first_success, second_success, first_finishes_last
+):
+    """The latest result and count are independent of provider completion order."""
+    record = await create(manager, repeat_policy="limited", max_notifications=2)
+    fixed = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda: fixed)
+    started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    outcomes = [
+        [{"channel": "first", "success": first_success}],
+        [{"channel": "second", "success": second_success}],
+    ]
+    calls = iter(range(2))
+
+    async def deliver(*args, **kwargs):
+        index = next(calls)
+        started[index].set()
+        await release[index].wait()
+        return outcomes[index]
+
+    monkeypatch.setattr(core, "async_deliver", deliver)
+    tasks = []
+    try:
+        for i in range(2):
+            tasks.append(asyncio.create_task(manager.async_trigger_now(record)))
+            await asyncio.wait_for(started[i].wait(), 3)
+        assert not record.enabled
+        assert on_disk(manager)[0]["notification_count"] == 2
+        for index in (1, 0) if first_finishes_last else (0, 1):
+            release[index].set()
+            await asyncio.wait_for(tasks[index], 3)
+    finally:
+        for gate in release:
+            gate.set()
+        await asyncio.gather(*tasks)
+    count = int(first_success) + int(second_success)
+    assert record.notification_count == count
+    assert record.last_delivery == outcomes[1]
+    assert record.last_accepted_at == (fixed.isoformat() if count else None)
+    assert record.enabled == (count < 2)
+    assert manager._runtimes[record.id].ready == record.enabled
+    assert not manager._delivery_store()
+    assert on_disk(manager)[0] == record.as_dict()
+
+
+async def test_failed_attempt_restores_previous_accepted_time(manager):
+    record = await create(manager)
+    await manager.async_trigger_now(record)
+    accepted = record.last_accepted_at
+    core.async_deliver.return_value = [{"success": False, "channel": "offline"}]
+    await manager.async_trigger_now(record)
+    assert record.last_accepted_at == accepted
+    assert record.notification_count == 1
+
+
+async def test_cancelled_final_write_after_failure_does_not_double_rollback(manager, monkeypatch):
+    record = await create(manager)
+    await manager.async_trigger_now(record)
+    core.async_deliver.return_value = [{"success": False, "channel": "offline"}]
+    save = manager.store.async_save
+    called = asyncio.Event()
+
+    async def block_once():
+        if manager.store.history[-1].event == "delivery_failed" and not called.is_set():
+            called.set()
+            await asyncio.Event().wait()
+        await save()
+
+    monkeypatch.setattr(manager.store, "async_save", block_once)
+    manager._schedule_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(called.wait(), 3)
+    await asyncio.wait_for(manager.async_shutdown(), 3)
+    assert on_disk(manager)[0]["notification_count"] == 1
+
+
+async def test_interrupted_real_channels_preserve_reservation(manager, monkeypatch):
+    record = await create(
+        manager,
+        repeat_policy="once",
+        delivery={
+            "use_defaults": False,
+            "persistent_notification": True,
+            "notify_entities": ["notify.phone"],
+        },
+    )
+    started = asyncio.Event()
+    create_notification = Mock()
+
+    async def blocked(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(delivery.persistent_notification, "async_create", create_notification)
+    monkeypatch.setattr(delivery, "_async_service_call", blocked)
+    monkeypatch.setattr(core, "async_deliver", delivery.async_deliver)
+    manager._schedule_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    await asyncio.wait_for(manager.async_shutdown(), 3)
+    create_notification.assert_called_once()
+    assert manager.store.history[-1].event == "delivery_interrupted"
+    assert on_disk(manager)[0]["notification_count"] == 1
+    assert not record.enabled
+
+
+async def test_expiry_during_failed_delivery_stays_terminal(manager, monkeypatch):
+    record = await create(
+        manager,
+        repeat_policy="once",
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def deliver(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return [{"success": False, "channel": "offline"}]
+
+    monkeypatch.setattr(core, "async_deliver", deliver)
+    task = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    try:
+        await manager._async_expire(record.id, record.revision)
+    finally:
+        release.set()
+        await task
+    assert not record.enabled and not record.active_occurrence
+    assert record.status == "expired"
+    assert record.qualifying_match_seen and not record.notification_count
+    assert record.id not in manager._runtimes
+
+
+async def test_expiry_consumed_across_actions_updates_and_reload(manager):
+    deadline = (dt_util.now() - timedelta(days=1)).isoformat()
+    record = await create(manager, expires_at=deadline, notify_on_expiry=True)
+    for toggle in (True, False):
+        await manager.async_set_paused(record, toggle)
+        await manager.async_set_enabled(record, toggle)
+    await manager.async_update(record, {"title": "Changed", "enabled": True})
+    await manager.async_update(record, {"cooldown": 10})
+    assert record.status == "expired" and not record.enabled
+    assert record.handled_expiry == deadline
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    restored = manager.store.records[record.id]
+    assert restored.status == "expired" and restored.expiry_handled()
+    assert core.async_deliver.await_count == 1
+    await manager.async_update(
+        restored, {"expires_at": (dt_util.now() + timedelta(days=1)).isoformat()}
+    )
+    assert restored.enabled and not restored.expiry_handled()
+    await asyncio.gather(*(manager._async_expire(restored.id, restored.revision) for _ in range(3)))
+    assert core.async_deliver.await_count == 2
+
+
+async def test_mixed_event_chain_visits_each_watch_once(manager):
+    records = [
+        await create(
+            manager,
+            name=f"Listener {index}",
+            triggers=[{key: "event", "event_type": f"{DOMAIN}_triggered"}],
+            repeat_policy="limited",
+            max_notifications=4,
+        )
+        for index, key in enumerate(("trigger", "type", "trigger"))
+    ]
+    await manager.async_trigger_now(records[0])
+    await manager.hass.async_block_till_done()
+    assert [record.notification_count for record in records] == [1, 1, 1]
+    assert core.async_deliver.await_count == 3
+
+
+async def test_failed_send_cannot_trigger_another_watch(manager):
+    origin = await create(manager)
+    other = await create(
+        manager,
+        triggers=[{"trigger": "event", "event_type": f"{DOMAIN}_triggered"}],
+        repeat_policy="once",
+    )
+    core.async_deliver.side_effect = [[{"success": False, "channel": "offline"}], OK]
+    await manager.async_trigger_now(origin)
+    await manager.hass.async_block_till_done()
+    assert core.async_deliver.await_count == 1
+    assert other.notification_count == 0
+
+
+@pytest.mark.parametrize("phase", ["expiry", "resolution"])
+async def test_restricted_template_exception_in_other_phases(manager, phase):
+    ordinary_user(manager)
+    if phase == "expiry":
+        record = await create(
+            manager,
+            "owner",
+            expires_at=(dt_util.now() - timedelta(days=1)).isoformat(),
+            notify_on_expiry=True,
+            expiry_message="{{ 1 / 0 }}",
+        )
+        assert record.status == "expired"
+        core.async_deliver.assert_not_awaited()
+    else:
+        record = await create(manager, "owner", resolve_when=DOOR, resolved_message="{{ 1 / 0 }}")
+        await manager.async_trigger_now(record)
+        manager.hass.states.async_set("binary_sensor.door", "off")
+        manager.hass.states.async_set("binary_sensor.door", "on")
+        await manager.hass.async_block_till_done()
+        assert record.status == "watching"
+        core.async_deliver.assert_awaited_once()
+    assert manager.store.history[-1].event == "template_error"
+
+
+async def test_old_expired_record_without_marker_remains_terminal(manager):
+    record = await create(
+        manager, expires_at=(dt_util.now() - timedelta(hours=1)).isoformat(), notify_on_expiry=True
+    )
+    data = record.as_dict()
+    data.pop("handled_expiry")
+    restored = NotificationRecord.from_dict(data)
+    assert restored.expiry_handled()
+    manager.store.records[restored.id] = restored
+    await manager.async_rebuild(restored)
+    await manager.async_set_enabled(restored, True)
+    assert not restored.enabled and restored.status == "expired"
+    assert core.async_deliver.await_count == 1
+
+
+async def test_cancel_before_dispatch_restores_previous_slot(manager, monkeypatch):
+    record = await create(manager, repeat_policy="limited", max_notifications=2)
+    await manager.async_trigger_now(record)
+    accepted = record.last_accepted_at
+    started = asyncio.Event()
+
+    async def render(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(core, "async_render", render)
+    task = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    await asyncio.wait_for(manager.async_shutdown(), 3)
+    assert task.cancelled()
+    assert record.last_accepted_at == accepted
+    assert record.enabled and record.notification_count == 1
+    assert on_disk(manager)[0]["notification_count"] == 1
+    core.async_deliver.assert_awaited_once()

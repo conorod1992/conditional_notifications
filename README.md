@@ -336,6 +336,8 @@ Allow a fixed number of accepted notifications, then stop.
 
 The remaining count is saved and survives a Home Assistant restart. If template rendering fails or every delivery channel fails, that attempt does not consume the repeat count. A qualifying trigger still counts as having happened for no-event expiry handling, so a provider failure does not turn into a misleading “nothing happened” alert.
 
+While sends overlap, each pending send holds one slot. A failure frees only its own slot. The latest outcome follows the order in which the watch accepted the triggers, even if an earlier provider call finishes last.
+
 ## Timing controls
 
 ### Cooldown
@@ -363,6 +365,8 @@ Example:
 If the state stops matching before the duration is reached, the pending occurrence is cancelled.
 
 ### Availability and expiry
+
+The deadline continues to run while a watch is paused. Each deadline is handled once, including across reloads. Changing the title, pausing or toggling an expired watch cannot send the expiry message again. Set a new future deadline or remove the expired deadline to watch again.
 
 You can limit when a notification is active using:
 
@@ -685,7 +689,9 @@ Conditional Notifications stores its records in Home Assistant's versioned stora
 
 Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Editing or deleting a record invalidates its previous listeners and pending duration callback.
 
-An occurrence reservation and its count are saved before notification providers are called. A completed all-channel or template failure rolls back the repeat count. There is no automatic provider retry loop; a crash after reservation retains conservative durable progress.
+The integration saves the occurrence count before calling providers. It releases that slot on a known total failure. If shutdown interrupts provider dispatch, a channel might already have accepted the message. History records the interruption and the count stays reserved to avoid duplicate sends. A crash after reservation also retains that count. The integration does not automatically retry delivery.
+
+Watches can listen for another watch's lifecycle events. Each watch participates at most once in a recent chain, with a limit of 16 hops. Only successful deliveries emit `conditional_notifications_triggered`.
 
 Concurrent callbacks re-check the current record revision and status before accepting an occurrence.
 

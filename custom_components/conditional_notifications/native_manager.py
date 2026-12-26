@@ -192,7 +192,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         self, candidate: NotificationRecord, *, allow_current: bool = False
     ) -> RuntimeSubscriptions | None:
         """Attach against a detached runtime. Callbacks ignore it until publication."""
-        if not candidate.enabled or candidate.paused:
+        if not candidate.enabled or candidate.paused or candidate.expiry_handled():
             return None
         await self._async_check_observation_access(candidate)
         now = dt_util.now()

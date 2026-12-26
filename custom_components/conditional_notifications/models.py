@@ -138,6 +138,7 @@ class NotificationRecord:
     last_ignored_reason: str | None = None
     last_delivery: list[dict[str, Any]] = field(default_factory=list)
     active_occurrence: bool = False
+    handled_expiry: str | None = None
 
     @classmethod
     def create(cls, definition: dict[str, Any], owner_id: str | None) -> NotificationRecord:
@@ -188,7 +189,10 @@ class NotificationRecord:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"record {key} must be a string or null")
 
-        for key in ("last_accepted_at", "last_trigger_at"):
+        # Older stores only recorded the terminal status.
+        if values.get("status") == "expired" and "handled_expiry" not in values:
+            values["handled_expiry"] = definition.get("expires_at")
+        for key in ("last_accepted_at", "last_trigger_at", "handled_expiry"):
             value = values.get(key)
             if value is not None:
                 if not isinstance(value, str):
@@ -222,6 +226,11 @@ class NotificationRecord:
             raise ValueError("record last_delivery must be a list of objects")
 
         return cls(**values)
+
+    def expiry_handled(self) -> bool:
+        return bool(self.handled_expiry) and parse_datetime(self.handled_expiry) == parse_datetime(
+            self.definition.get("expires_at")
+        )
 
     def is_temporally_active(self, now: datetime) -> bool:
         available = parse_datetime(self.definition.get("available_from"))

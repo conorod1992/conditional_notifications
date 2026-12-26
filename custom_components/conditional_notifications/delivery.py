@@ -11,7 +11,6 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers.template import Template, TemplateError
 from homeassistant.util import dt as dt_util
 from jinja2 import StrictUndefined
-from jinja2 import TemplateError as JinjaTemplateError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from .const import DOMAIN
@@ -20,6 +19,10 @@ from .models import NotificationRecord, parse_datetime
 DELIVERY_TIMEOUT_SECONDS = 30
 _RESTRICTED_TEMPLATES = ImmutableSandboxedEnvironment(undefined=StrictUndefined)
 _RESTRICTED_TEMPLATES.globals.update(now=dt_util.now, utcnow=dt_util.utcnow)
+
+
+class DeliveryInterrupted(asyncio.CancelledError):
+    """Cancellation after provider dispatch, when side effects are possible."""
 
 
 async def async_render(
@@ -38,7 +41,9 @@ async def async_render(
             # No HA globals, state functions, registries, or service access.
             try:
                 return _RESTRICTED_TEMPLATES.from_string(source).render(variables)
-            except JinjaTemplateError as err:
+            except Exception as err:
+                # Jinja propagates Python errors such as ZeroDivisionError and
+                # OverflowError directly. Use HA's normal rendering boundary.
                 raise TemplateError(err) from err
     return str(Template(source, hass).async_render(variables, parse_result=False))
 
@@ -209,7 +214,11 @@ async def async_deliver(
         *(deliver_notify_service(service) for service in delivery.get("notify_services", [])),
     ]
     if tasks:
-        results.extend(await asyncio.gather(*tasks))
+        try:
+            results.extend(await asyncio.gather(*tasks))
+        except asyncio.CancelledError as err:
+            # A sibling channel may already have accepted the notification.
+            raise DeliveryInterrupted from err
 
     if not results:
         results.append(
