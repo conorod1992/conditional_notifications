@@ -276,12 +276,15 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             "trigger": {
                 **context,
                 "platform": context["type"],
+                "from_state": None,
                 "to_state": state,
                 "id": source.get("id", str(index)),
                 "idx": str(index),
                 "alias": source.get("alias"),
             }
         }
+        if context["type"] == "zone":
+            variables["trigger"]["zone"] = self.hass.states.get(context["zone_entity_id"])
         if runtime is not None and (script := runtime.native_variables.get(index)):
             try:
                 variables.update(script.async_render(self.hass, variables))
@@ -292,8 +295,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 return None
         return variables
 
-    def _resolution_duration_definition(self, record: NotificationRecord) -> dict[str, Any] | None:
-        return legacy_trigger_view(record.definition.get("resolve_when", {}))
+    def _resolution_projection(self, record: NotificationRecord) -> dict[str, Any] | None:
+        source = record.definition.get("resolve_when")
+        return legacy_trigger_view(source) if isinstance(source, dict) else None
 
     async def async_rebuild(
         self,
@@ -489,15 +493,6 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             CURRENT_CONDITION_CHECKERS.reset(checker_token)
             CURRENT_TRIGGER.reset(trigger_token)
 
-    def _resolution_is_transient(self, record: NotificationRecord) -> bool:
-        source = record.definition.get("resolve_when", {})
-        projected = legacy_trigger_view(source)
-        return (
-            projected is None
-            or projected.get("type") in {"event", "named"}
-            or (projected.get("type") == "state" and "to" not in projected)
-        )
-
     async def _async_resolve(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
         record = self.store.records.get(record_id)
         if record is None or record.revision != revision or not record.active_occurrence:
@@ -514,17 +509,19 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         return await super().async_test(record)
 
     def _current_resolution_context(self, record: NotificationRecord) -> dict[str, Any] | None:
-        """Evaluate current-state semantics only for safely projectable native triggers."""
-        source = record.definition.get("resolve_when")
-        if not isinstance(source, dict) or not record.active_occurrence:
+        """Use the same native identity and variables as a live resolution."""
+        context = super()._current_resolution_context(record)
+        if context is None:
             return None
-        definition = legacy_trigger_view(source)
-        if definition is None:
-            return None
-        if definition.get("type") not in {"state", "numeric_state", "zone"}:
-            return None
-        return self._resolution_context_for_state(
-            record, definition, self.hass.states.get(definition["entity_id"])
+        source = record.definition["resolve_when"]
+        if not is_native_trigger(source):
+            return context
+        index = context["trigger_index"]
+        variables = self._current_variables(self._runtimes.get(record.id), source, context, index)
+        return (
+            normalize_native_trigger_context(self.hass, variables, index, source)
+            if variables
+            else None
         )
 
     async def _async_match_current(self, record: NotificationRecord) -> None:

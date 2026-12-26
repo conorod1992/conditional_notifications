@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import datetime, timedelta
@@ -22,6 +21,7 @@ from .conditions import (
     async_evaluate_conditions,
     is_unknown_state,
     numeric_matches,
+    numeric_value,
     state_value,
     zone_matches,
 )
@@ -776,12 +776,8 @@ class NotificationManager:
                 )
 
         else:
-            raw = state_value(state, attribute)
-            try:
-                value = float(raw)
-            except (TypeError, ValueError):
-                return
-            if not math.isfinite(value) or not numeric_matches(value, definition):
+            value = numeric_value(state, attribute)
+            if not numeric_matches(value, definition):
                 return
             context = {
                 "type": "numeric_state",
@@ -797,12 +793,7 @@ class NotificationManager:
             }
 
             def still_matches(current: Any) -> bool:
-                raw_value = state_value(current, attribute)
-                try:
-                    current_value = float(raw_value)
-                except (TypeError, ValueError):
-                    return False
-                return math.isfinite(current_value) and numeric_matches(current_value, definition)
+                return numeric_matches(numeric_value(current, attribute), definition)
 
         runtime.guard_duration(index, entity_id, still_matches)
 
@@ -954,9 +945,13 @@ class NotificationManager:
         if allow_current and record.definition.get("match_current_state"):
             await self._async_match_current(record)
 
+    def _resolution_projection(self, record: NotificationRecord) -> dict[str, Any] | None:
+        """Return the state predicate we can safely recheck for a resolution."""
+        return record.definition.get("resolve_when")
+
     def _current_resolution_context(self, record: NotificationRecord) -> dict[str, Any] | None:
         """Describe a currently satisfied transition-like resolution conservatively."""
-        definition = record.definition.get("resolve_when")
+        definition = self._resolution_projection(record)
         if not definition or not record.active_occurrence:
             return None
         if definition.get("type") not in {"state", "numeric_state", "zone"}:
@@ -985,16 +980,11 @@ class NotificationManager:
                 actual is not None and not is_unknown_state(actual) and actual == definition["to"]
             )
         elif kind == "numeric_state":
-            raw = state_value(current, definition.get("attribute"))
-            try:
-                actual = float(raw)
-            except (TypeError, ValueError):
-                actual = None
-            if actual is not None and not math.isfinite(actual):
-                actual = None
+            actual = numeric_value(current, definition.get("attribute"))
             matched = numeric_matches(actual, definition)
         else:
-            if self.hass.states.get(definition["zone_entity_id"]) is None:
+            zone = self.hass.states.get(definition["zone_entity_id"])
+            if zone is None:
                 return None
             try:
                 inside = zone_matches(
@@ -1008,13 +998,32 @@ class NotificationManager:
             actual = current.state
         if not matched:
             return None
-        return {
+        context = {
             "type": kind,
+            "trigger_index": len(record.definition["triggers"]),
             "entity_id": entity_id,
+            "friendly_name": current.attributes.get("friendly_name", entity_id),
             "current_value": actual,
             "matched_current_resolution": True,
             "timestamp": dt_util.now().isoformat(),
         }
+        if kind == "state":
+            context.update(from_state=None, to_state=actual, attribute=definition.get("attribute"))
+        elif kind == "numeric_state":
+            context.update(
+                previous_value=None,
+                value=actual,
+                above=definition.get("above"),
+                below=definition.get("below"),
+                attribute=definition.get("attribute"),
+            )
+        else:
+            context.update(
+                zone_entity_id=definition["zone_entity_id"],
+                zone=zone.attributes.get("friendly_name", definition["zone_entity_id"]),
+                event=definition["event"],
+            )
+        return context
 
     async def _async_resolve_if_current(self, record: NotificationRecord) -> None:
         if context := self._current_resolution_context(record):
@@ -1213,7 +1222,9 @@ class NotificationManager:
                 self._add_history(current, event, summary, details)
                 await self.store.async_save()
             if delivered:
-                if pending_resolution is not None and self._resolution_is_transient(current):
+                if pending_resolution is not None and self._can_apply_pending_resolution(
+                    current, pending_resolution
+                ):
                     await self._async_resolve(record_id, revision, pending_resolution)
                 else:
                     await self._async_resolve_if_current(current)
@@ -1287,8 +1298,27 @@ class NotificationManager:
             if stopped:
                 self._broadcast("error", record, record.id)
 
-    def _resolution_is_transient(self, record: NotificationRecord) -> bool:
-        return record.definition.get("resolve_when", {}).get("type") in {"event", "named"}
+    def _can_apply_pending_resolution(
+        self, record: NotificationRecord, trigger: dict[str, Any]
+    ) -> bool:
+        """Retain a real transition and its variables while its proof is still valid."""
+        definition = self._resolution_projection(record)
+        if (
+            definition is None
+            or definition.get("type") in {"event", "named"}
+            or (definition.get("type") == "state" and "to" not in definition)
+        ):
+            return True
+        when = parse_datetime(trigger.get("timestamp"))
+        state = self.hass.states.get(definition["entity_id"])
+        # If it changed while a provider was busy, evaluate the new state
+        # from scratch, including any required continuous duration.
+        return (
+            when is not None
+            and state is not None
+            and state.last_updated <= when
+            and self._resolution_context_for_state(record, definition, state) is not None
+        )
 
     async def _async_resolve(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
         record = self.store.records.get(record_id)

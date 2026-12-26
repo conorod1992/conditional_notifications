@@ -337,6 +337,8 @@ async def async_attach_native_resolution_trigger(
             accepted(normalize_native_trigger_context(hass, run_variables, index, definition))
 
     validated[0].setdefault("id", str(index))
+    if "variables" in validated[0]:
+        runtime.native_variables[index] = validated[0]["variables"]
     return await _async_initialize_native(
         runtime, validated, action, f"{name} resolution", "resolve_when"
     )

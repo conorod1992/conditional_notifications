@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -12,7 +11,7 @@ from homeassistant.exceptions import ConditionError
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
-from .conditions import is_unknown_state, numeric_matches, state_value, zone_matches
+from .conditions import is_unknown_state, numeric_matches, numeric_value, state_value, zone_matches
 from .const import DOMAIN
 from .security import NAMED_TRIGGER_ADMIN_SCOPE
 from .snapshots import runtime_snapshot
@@ -61,17 +60,8 @@ def _state_still_matches(definition: dict[str, Any], state: State | None) -> boo
 def _numeric_match(
     definition: dict[str, Any], old: State | None, new: State | None
 ) -> tuple[bool, float | None, float | None]:
-    def number(state: State | None) -> float | None:
-        raw = state_value(state, definition.get("attribute"))
-        if raw is None or is_unknown_state(raw):
-            return None
-        try:
-            number = float(raw)
-        except (TypeError, ValueError):
-            return None
-        return number if math.isfinite(number) else None
-
-    previous, current = number(old), number(new)
+    attribute = definition.get("attribute")
+    previous, current = numeric_value(old, attribute), numeric_value(new, attribute)
     return (
         old is not None
         and numeric_matches(current, definition)
@@ -138,11 +128,16 @@ class RuntimeSubscriptions:
 
         @callback
         def finished(_: datetime) -> None:
+            # A callback already queued when the proof was cancelled must
+            # never consume a newer proof for the same trigger.
+            if self._duration.get(index) is not unsubscribe:
+                return
             self._duration.pop(index, None)
             if not self.cancelled:
                 action()
 
-        self._duration[index] = async_call_later(self.hass, seconds, finished)
+        unsubscribe = async_call_later(self.hass, seconds, finished)
+        self._duration[index] = unsubscribe
 
     def guard_duration(
         self, index: int, entity_id: str, matches: Callable[[State | None], bool]
@@ -253,12 +248,7 @@ def attach_trigger(
                 if kind == "state":
                     still_matching = _state_still_matches(definition, new)
                 elif kind == "numeric_state":
-                    try:
-                        value = float(state_value(new, definition.get("attribute")))
-                    except (TypeError, ValueError):
-                        value = None
-                    if value is not None and not math.isfinite(value):
-                        value = None
+                    value = numeric_value(new, definition.get("attribute"))
                     still_matching = numeric_matches(value, definition)
                 if not still_matching:
                     runtime.cancel_duration(index)
@@ -274,12 +264,7 @@ def attach_trigger(
                 if kind == "state":
                     still_matches = _state_still_matches(definition, current)
                 elif kind == "numeric_state":
-                    try:
-                        value = float(state_value(current, definition.get("attribute")))
-                    except (TypeError, ValueError):
-                        value = None
-                    if value is not None and not math.isfinite(value):
-                        value = None
+                    value = numeric_value(current, definition.get("attribute"))
                     still_matches = numeric_matches(value, definition)
                 if still_matches:
                     dispatch(context)

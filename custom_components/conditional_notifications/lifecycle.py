@@ -223,7 +223,7 @@ class LifecycleNotificationManager(NotificationManager):
         if context is None:
             return
 
-        definition = self._resolution_duration_definition(record)
+        definition = self._resolution_projection(record)
         if definition is None:
             return
         seconds = duration_seconds(definition.get("for"))
@@ -254,9 +254,6 @@ class LifecycleNotificationManager(NotificationManager):
         # resolution condition was already true, begin proving the duration
         # from now rather than assuming time before this point was continuous.
         runtime.schedule_duration(resolution_index, seconds, duration_done)
-
-    def _resolution_duration_definition(self, record: NotificationRecord) -> dict[str, Any] | None:
-        return record.definition.get("resolve_when", {})
 
     async def _async_resolve_after_duration(self, record_id: str, revision: int) -> None:
         """Resolve only if the condition still matches after the full duration."""

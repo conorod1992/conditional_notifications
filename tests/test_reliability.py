@@ -1470,3 +1470,157 @@ async def test_delivery_stops_if_owner_is_no_longer_active(manager, monkeypatch,
     post.assert_not_called()
     send.assert_not_awaited()
     assert results and not any(item["success"] for item in results)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("kind", ["state", "numeric_state"])
+@pytest.mark.parametrize("duration", [False, True])
+async def test_current_resolution_supplies_the_template_context(
+    manager, monkeypatch, native, kind, duration
+):
+    timers = []
+
+    def schedule(_hass, seconds, callback):
+        timers.append((seconds, callback))
+        return lambda: None
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", schedule
+    )
+    manager.hass.states.async_set("sensor.door", "closed", {"friendly_name": "Door", "level": 1})
+    source = {"trigger" if native else "type": kind, "entity_id": "sensor.door"}
+    message = "{{ trigger.friendly_name }} {{ trigger.trigger_index }} "
+    if kind == "state":
+        source["to"] = "closed"
+        message += "{{ trigger.to_state.state }}" if native else "{{ trigger.to_state }}"
+        expected = "Door 1 closed"
+    else:
+        source.update(attribute="level", below=3)
+        message += "{{ trigger.value | int }} {{ trigger.below | int }}"
+        expected = "Door 1 1 3"
+    if native:
+        source.update(id="clear", variables={"label": "{{ trigger.to_state.state | upper }}"})
+        message += " {{ trigger.id }} {{ trigger.variables.label }}"
+        expected += " clear CLOSED"
+    if duration:
+        source["for"] = {"seconds": 2}
+    record = await create(manager, resolve_when=source, resolved_message=message)
+    await manager.async_trigger_now(record)
+    if duration:
+        assert record.active_occurrence and len(timers) == 1
+        assert timers[0][0] == 2
+        timers[0][1](dt_util.now())
+        await manager.hass.async_block_till_done()
+    assert not record.active_occurrence
+    assert core.async_deliver.await_count == 2
+    assert core.async_deliver.await_args.args[3] == expected
+    details = manager.store.history[-1].details["trigger"]
+    assert details["matched_current_resolution"] and details["current_value"] in ("closed", 1)
+
+
+@pytest.mark.parametrize("still_true", [False, True])
+async def test_resolution_during_delivery_keeps_transition_data_only_while_true(
+    manager, still_true
+):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_first(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return OK
+
+    core.async_deliver.side_effect = hold_first
+    manager.hass.states.async_set("binary_sensor.door", "on")
+    record = await create(
+        manager,
+        resolve_when={
+            "trigger": "state",
+            "id": "closed",
+            "entity_id": "binary_sensor.door",
+            "to": "off",
+        },
+        resolved_message="{{ trigger.id }} {{ trigger.from_state.state }} to {{ trigger.to_state.state }}",
+    )
+    pending = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    try:
+        manager.hass.states.async_set("binary_sensor.door", "off")
+        await manager.hass.async_block_till_done()
+        assert manager._pending_resolution_store()
+        if not still_true:
+            manager.hass.states.async_set("binary_sensor.door", "on")
+            await manager.hass.async_block_till_done()
+    finally:
+        release.set()
+        await asyncio.wait_for(pending, 3)
+    assert record.active_occurrence != still_true
+    if still_true:
+        assert core.async_deliver.await_count == 2
+        assert core.async_deliver.await_args.args[3] == "closed on to off"
+    else:
+        core.async_deliver.assert_awaited_once()
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_current_zone_resolution_includes_zone_and_person(manager, native):
+    manager.hass.states.async_set(
+        "zone.work", "0", {"friendly_name": "Work", "latitude": 51, "longitude": -8, "radius": 120}
+    )
+    manager.hass.states.async_set(
+        "person.alex", "work", {"in_zones": ["zone.work"], "friendly_name": "Alex"}
+    )
+    definition = {
+        "trigger" if native else "type": "zone",
+        "entity_id": "person.alex",
+        "zone" if native else "zone_entity_id": "zone.work",
+        "event": "enter",
+    }
+    message = "{{ trigger.friendly_name }} {{ trigger.event }} "
+    message += "{{ trigger.zone.attributes.friendly_name }}" if native else "{{ trigger.zone }}"
+    record = await create(manager, resolve_when=definition, resolved_message=message)
+    await manager.async_trigger_now(record)
+    assert not record.active_occurrence
+    assert core.async_deliver.await_args.args[3] == "Alex enter Work"
+
+
+async def test_replaced_duration_ignores_queued_callback(manager, monkeypatch):
+    timers = []
+
+    def schedule(_hass, _seconds, callback):
+        timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", schedule
+    )
+    manager.hass.states.async_set("binary_sensor.door", "off")
+    record = await create(manager, triggers=[{**DOOR, "for": 10}])
+    for state in ("on", "off", "on"):
+        manager.hass.states.async_set("binary_sensor.door", state)
+        await manager.hass.async_block_till_done()
+    assert len(timers) == 2
+    timers[0](dt_util.now())
+    await manager.hass.async_block_till_done()
+    core.async_deliver.assert_not_awaited()
+    timers[1](dt_util.now())
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1
+
+
+async def test_out_of_range_numeric_attribute_cannot_break_an_active_watch(manager):
+    manager.hass.states.async_set("sensor.level", "ok", {"load": 10**400})
+    record = await create(
+        manager,
+        resolve_when={
+            "type": "numeric_state",
+            "entity_id": "sensor.level",
+            "attribute": "load",
+            "below": 10,
+        },
+    )
+    await manager.async_trigger_now(record)
+    assert record.active_occurrence
+    manager.hass.states.async_set("sensor.level", "ok", {"load": 1})
+    await manager.hass.async_block_till_done()
+    assert not record.active_occurrence
