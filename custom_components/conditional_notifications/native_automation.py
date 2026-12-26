@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util
 
 from .conditions import is_unknown_state, numeric_value
 from .const import DOMAIN
+from .models import duration_seconds
 from .snapshots import runtime_snapshot
 from .validation import DefinitionError
 
@@ -92,8 +93,8 @@ def legacy_trigger_view(definition: dict[str, Any]) -> dict[str, Any] | None:
         if "for" in result:
             try:
                 # Dynamic durations belong exclusively to HA's native listener.
-                seconds = cv.positive_time_period(result["for"]).total_seconds()
-            except (vol.Invalid, TypeError, ValueError):
+                seconds = duration_seconds(cv.positive_time_period(result["for"]).total_seconds())
+            except (vol.Invalid, TypeError, ValueError, OverflowError):
                 return None
             result["for"] = seconds
 
@@ -141,7 +142,7 @@ async def async_prepare_native_trigger(
     try:
         base = cv.TRIGGER_SCHEMA([deepcopy(definition)])
         validated = await trigger_helper.async_validate_trigger_config(hass, base)
-    except (vol.Invalid, HomeAssistantError, KeyError, TypeError, ValueError) as err:
+    except (vol.Invalid, HomeAssistantError, KeyError, TypeError, ValueError, OverflowError) as err:
         raise _definition_error(path, err) from err
     if not validated:
         raise DefinitionError(path, "must contain at least one trigger")
@@ -157,7 +158,7 @@ async def async_prepare_native_condition(
     try:
         base = cv.CONDITIONS_SCHEMA([deepcopy(definition)])
         validated = await condition_helper.async_validate_conditions_config(hass, base)
-    except (vol.Invalid, HomeAssistantError, KeyError, TypeError, ValueError) as err:
+    except (vol.Invalid, HomeAssistantError, KeyError, TypeError, ValueError, OverflowError) as err:
         raise _definition_error(path, err) from err
     if len(validated) != 1:
         raise DefinitionError(path, "must describe exactly one Home Assistant condition")

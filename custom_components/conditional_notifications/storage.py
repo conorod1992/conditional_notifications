@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any
 from uuid import uuid4
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
+from homeassistant.util.json import SerializationError
 
-from .const import STORAGE_KEY, STORAGE_VERSION
+from .const import DOMAIN, STORAGE_KEY, STORAGE_VERSION
 from .models import HistoryItem, NotificationRecord, parse_datetime
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,7 +29,59 @@ def _history_time(timestamp: str) -> datetime | None:
 
 
 class _VersionedStore(Store[dict[str, Any]]):
-    """Provide an explicit migration seam for future storage evolution."""
+    """Track write failures before HA logs them and returns from async_save."""
+
+    _write_failed: bool | None = None
+
+    @property
+    def saved(self) -> bool:
+        """A read-only or deferred shutdown write cannot confirm a reservation."""
+        return (
+            self._write_failed is False
+            and not self._read_only
+            and self.hass.state is not CoreState.stopping
+        )
+
+    async def _async_write_data(self, data: dict[str, Any]) -> None:
+        # Cancelling an await does not stop the executor's atomic rename.
+        # Keep HA's write lock until it finishes, even during unload, so a
+        # cancelled reservation cannot overwrite a subsequent rollback.
+        write = self.hass.async_create_task(self._async_write_checked(data), eager_start=True)
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A caller cancellation and entry unload can both cancel this task.
+            draining = asyncio.gather(write, return_exceptions=True)
+            while not draining.done():
+                try:
+                    await asyncio.shield(draining)
+                except asyncio.CancelledError:
+                    continue
+            raise
+
+    async def _async_write_checked(self, data: dict[str, Any]) -> None:
+        # HA's Store coalesces snapshots and catches serialization and disk
+        # errors around this hook. Leave its lock and atomic writes intact.
+        try:
+            await super()._async_write_data(data)
+        except (SerializationError, WriteError, OSError) as err:
+            if not self._write_failed:
+                self._write_failed = True
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    "storage_write_failed",
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.ERROR,
+                    translation_key="storage_write_failed",
+                )
+            if isinstance(err, OSError):
+                raise WriteError(str(err)) from err
+            raise
+        # A previous manager may have raised the issue before an entry reload.
+        if self._write_failed is not False:
+            self._write_failed = False
+            ir.async_delete_issue(self.hass, DOMAIN, "storage_write_failed")
 
     async def _async_migrate_func(
         self, old_major_version: int, old_minor_version: int, old_data: dict[str, Any]
@@ -102,17 +158,17 @@ class NotificationStore:
             used_ids.add(item["id"])
 
         self.history = []
+        cursor_ids: set[str] = set()
         for item in data.get("history", []):
             try:
                 if not isinstance(item, dict):
                     raise ValueError("history item must be an object")
-                history_item = HistoryItem(**item)
+                history_item = HistoryItem(**{"id": "", **item})
                 if (
                     not isinstance(history_item.details, dict)
                     or not all(
                         isinstance(value, str) and value
                         for value in (
-                            history_item.id,
                             history_item.notification_id,
                             history_item.event,
                             history_item.summary,
@@ -129,13 +185,25 @@ class NotificationStore:
                     or _history_time(history_item.timestamp) is None
                 ):
                     raise ValueError("history timestamp is required")
+                # The paging API needs a distinct, usable cursor for every row.
+                cursor = history_item.id
+                if (
+                    not isinstance(cursor, str)
+                    or not cursor.strip()
+                    or len(cursor) > 128
+                    or cursor in cursor_ids
+                ):
+                    history_item.id = uuid4().hex
+                    self.repair_ids_changed = True
+                cursor_ids.add(history_item.id)
                 self.history.append(history_item)
             except (TypeError, ValueError) as err:
                 _LOGGER.warning(
                     "Ignoring malformed Conditional Notifications history item: %s", err
                 )
 
-    async def async_save(self) -> None:
+    async def async_save(self) -> bool:
+        """Report whether a subsequent provider call has a durable reservation."""
         await self._store.async_save(
             {
                 "records": [record.storage_snapshot() for record in self.records.values()],
@@ -144,6 +212,7 @@ class NotificationStore:
                 "history": [item.as_dict() for item in self.history],
             }
         )
+        return not isinstance(self._store, _VersionedStore) or self._store.saved
 
     def add_history(self, item: HistoryItem, *, days: int, maximum: int) -> None:
         self.history.append(item)

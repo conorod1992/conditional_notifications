@@ -1096,7 +1096,7 @@ class NotificationManager:
                 if (
                     debounce
                     and last_trigger_at
-                    and now < last_trigger_at + timedelta(seconds=debounce)
+                    and now - last_trigger_at < timedelta(seconds=debounce)
                 ):
                     await self._async_persist_ignored(record, "Ignored by debounce")
                     return
@@ -1107,7 +1107,7 @@ class NotificationManager:
                 if (
                     cooldown
                     and last_accepted_at
-                    and now < last_accepted_at + timedelta(seconds=cooldown)
+                    and now - last_accepted_at < timedelta(seconds=cooldown)
                 ):
                     await self._async_persist_ignored(record, "Cooldown is still active")
                     return
@@ -1150,7 +1150,18 @@ class NotificationManager:
                 )
                 # Reserve the occurrence durably before provider side effects. A total
                 # delivery/template failure rolls the count and completion state back.
-                await self.store.async_save()
+                if await self.store.async_save() is False:
+                    summary = "Notification skipped because the occurrence could not be saved"
+                    results = [{"channel": "storage", "success": False, "error": summary}]
+                    group.settle(record, sequence, keep=False, results=results)
+                    self._release_reservations(delivery_key, group)
+                    self._add_history(
+                        record, "delivery_failed", summary, {"occurrence": occurrence}
+                    )
+                    # Replace any queued snapshot that included the failed reservation.
+                    await self.store.async_save()
+                    self._broadcast("delivery_failed", record, record_id)
+                    return
             try:
                 title = await async_render(self.hass, record.definition["title"], trigger, record)
                 message = await async_render(
@@ -1269,10 +1280,17 @@ class NotificationManager:
             self._add_history(
                 record, "resolved", "Active occurrence resolved", {"trigger": trigger}
             )
-            await self.store.async_save()
+            saved = await self.store.async_save()
+            if saved is False and record.definition.get("resolved_message"):
+                self._add_history(
+                    record,
+                    "delivery_failed",
+                    "Resolution message skipped because the change could not be saved",
+                    {"phase": "resolution"},
+                )
         if record.definition.get("clear_on_resolve", True):
             async_clear(self.hass, record.id)
-        if source := record.definition.get("resolved_message"):
+        if saved is not False and (source := record.definition.get("resolved_message")):
             try:
                 title = await async_render(
                     self.hass,
@@ -1349,7 +1367,14 @@ class NotificationManager:
             record.handled_expiry = record.definition.get("expires_at")
             record.updated_at = utc_iso()
             self._add_history(record, "expired", "Observation window expired")
-            await self.store.async_save()
+            if await self.store.async_save() is False and should_notify:
+                should_notify = False
+                self._add_history(
+                    record,
+                    "delivery_failed",
+                    "Expiry message skipped because the change could not be saved",
+                    {"phase": "expiry"},
+                )
             if runtime := self._runtimes.pop(record.id, None):
                 runtime.cancel()
         if should_notify:

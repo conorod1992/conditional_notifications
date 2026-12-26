@@ -36,7 +36,22 @@ def test_minimal_definition_is_normalized():
         ({"match": "all"}, "match"),
         ({"repeat_policy": "sometimes"}, "repeat_policy"),
         ({"repeat_policy": "limited", "max_notifications": 0}, "max_notifications"),
+        ({"repeat_policy": "limited", "max_notifications": 1.5}, "max_notifications"),
+        ({"repeat_policy": "limited", "max_notifications": float("inf")}, "max_notifications"),
         ({"cooldown": -1}, "cooldown"),
+        ({"cooldown": 10**12}, "cooldown"),
+        ({"debounce": {"days": 10**12}}, "debounce"),
+        (
+            {
+                "match": "all_within",
+                "triggers": [
+                    {"type": "named", "trigger_id": "a"},
+                    {"type": "named", "trigger_id": "b"},
+                ],
+                "match_window": 10**100,
+            },
+            "match_window",
+        ),
         ({"debounce": {"fortnights": 1}}, "debounce"),
         ({"expires_at": "2026-08-15T10:00:00"}, "expires_at"),
         ({"notify_on_expiry": True}, "notify_on_expiry"),

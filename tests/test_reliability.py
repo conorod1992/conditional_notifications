@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +34,9 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import condition, llm, trigger
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 
 pytestmark = pytest.mark.asyncio
 OK = [{"channel": "stub", "success": True}]
@@ -1230,3 +1233,143 @@ async def test_waiting_transition_stops_at_shutdown(manager, phase):
     await pending
     core.async_deliver.assert_not_awaited()
     assert on_disk(manager) == saved
+
+
+async def test_native_fragment_is_checked_for_storage_after_placeholder_replacement(manager):
+    record = await create(manager)
+    with pytest.raises(DefinitionError):
+        await create(
+            manager, triggers=[{"trigger": "event", "event_type": "local", "alias": "\ud800"}]
+        )
+    await manager.async_update(record, {"title": "After invalid input"})
+    assert on_disk(manager)[0]["definition"]["title"] == "After invalid input"
+
+
+async def test_a_bad_duration_in_storage_does_not_block_other_watches(manager):
+    healthy = await create(manager)
+    broken = await create(manager)
+    broken.definition["cooldown"] = 1e100
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert manager.store.invalid_records[0]["id"] == broken.id
+    await manager.async_trigger_now(manager.store.records[healthy.id])
+    assert core.async_deliver.await_count == 1
+
+
+@pytest.mark.parametrize("failure", [WriteError("disk full"), OSError("no space")])
+async def test_unwritten_reservation_never_reaches_provider_and_recovers(
+    manager, monkeypatch, failure
+):
+    record = await create(manager, repeat_policy="once")
+    issues = ir.async_get(manager.hass)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager.store._store, "_write_prepared_data", Mock(side_effect=failure))
+        await manager.async_trigger_now(record)
+        core.async_deliver.assert_not_awaited()
+        assert record.notification_count == 0 and record.enabled
+        assert record.last_delivery[0]["channel"] == "storage"
+        assert not record.last_delivery[0]["success"]
+        assert on_disk(manager)[0]["notification_count"] == 0
+        assert issues.async_get_issue(DOMAIN, "storage_write_failed") is not None
+    await manager.async_trigger_now(record)
+    assert on_disk(manager)[0]["notification_count"] == 1
+    assert not record.enabled
+    core.async_deliver.assert_awaited_once()
+    assert issues.async_get_issue(DOMAIN, "storage_write_failed") is None
+
+
+async def test_damaged_history_ids_can_still_page_after_reload(manager):
+    record = await create(manager)
+    for i in range(3):
+        manager._add_history(record, "updated", str(i))
+    manager.store.history[0].id = "a" * 129
+    manager.store.history[1].id = manager.store.history[2].id
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    ids = []
+    before = None
+    for _ in range(4):
+        page = manager.history_page_for_user("admin", True, None, limit=1, before=before)
+        ids.append(page["items"][0]["id"])
+        before = page["next_cursor"]
+    assert before is None and len(set(ids)) == 4 and all(len(key) <= 128 for key in ids)
+    saved = json.loads(Path(manager.store._store.path).read_text())["data"]["history"]
+    assert [row["id"] for row in reversed(saved)] == ids
+
+
+@pytest.mark.parametrize("phase", ["resolution", "expiry"])
+async def test_secondary_send_waits_for_durable_transition(manager, monkeypatch, phase):
+    record = await create(
+        manager,
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    if phase == "resolution":
+        await manager.async_trigger_now(record)
+        core.async_deliver.reset_mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            manager.store._store, "_write_prepared_data", Mock(side_effect=WriteError("disk full"))
+        )
+        if phase == "expiry":
+            await manager._async_expire(record.id, record.revision)
+        else:
+            await manager._async_resolve(record.id, record.revision, {"type": "state"})
+        core.async_deliver.assert_not_awaited()
+        assert manager.store.history[-1].event == "delivery_failed"
+        assert manager.store.history[-1].details["phase"] == phase
+    # A new manager still shares the HA issue registry and must clear a stale warning.
+    assert ir.async_get(manager.hass).async_get_issue(DOMAIN, "storage_write_failed") is not None
+    other = NotificationStore(manager.hass)
+    await other.async_load()
+    await other.async_save()
+    assert ir.async_get(manager.hass).async_get_issue(DOMAIN, "storage_write_failed") is None
+
+
+@pytest.mark.parametrize("field", ["last_accepted_at", "last_trigger_at"])
+async def test_extreme_persisted_time_cannot_break_the_list_or_trigger(manager, field):
+    record = await create(manager, cooldown=120, debounce=120)
+    setattr(record, field, "9999-12-31T23:59:59+00:00")
+    assert record.public_dict()["next_eligible_at"] is None
+    await manager.async_trigger_now(record)
+    core.async_deliver.assert_not_awaited()
+    assert record.last_ignored_reason
+
+
+async def test_cancelled_reservation_cannot_overwrite_its_rollback(manager, monkeypatch):
+    record = await create(manager, repeat_policy="once")
+    store = manager.store._store
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = asyncio.Event()
+    write = store._write_prepared_data
+
+    def slow_disk(*args):
+        if not started.is_set():
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            write(*args)
+            loop.call_soon_threadsafe(finished.set)
+            return
+        write(*args)
+
+    monkeypatch.setattr(store, "_write_prepared_data", slow_disk)
+    task = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    try:
+        # Without serialization the rollback finishes while the first write
+        # is still in the executor, and the original reservation wins on disk.
+        await asyncio.wait({task}, timeout=0.1)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(finished.wait(), 3)
+    core.async_deliver.assert_not_awaited()
+    assert record.notification_count == on_disk(manager)[0]["notification_count"] == 0

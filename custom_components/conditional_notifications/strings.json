@@ -1,5 +1,11 @@
 {
   "title": "Conditional Notifications",
+  "issues": {
+    "storage_write_failed": {
+      "title": "Conditional Notifications could not save changes",
+      "description": "Check the Home Assistant logs, available disk space and storage permissions. Recent changes may be lost on restart. A watch skips sending if it cannot save its occurrence count. After correcting the problem, save a watch to verify storage. This warning clears after a successful write."
+    }
+  },
   "config": {
     "step": {
       "user": {

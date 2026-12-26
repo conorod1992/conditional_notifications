@@ -52,7 +52,7 @@ def _finite_number(value: Any, path: str) -> float:
         _error(path, "must be a finite number")
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         _error(path, "must be a finite number")
     if not math.isfinite(number):
         _error(path, "must be a finite number")
@@ -375,11 +375,14 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
         _error("repeat_policy", "must be once, every, or limited")
     result["repeat_policy"] = policy
     if policy == "limited":
-        if isinstance(result.get("max_notifications"), bool):
+        maximum_count = result.get("max_notifications")
+        if isinstance(maximum_count, bool) or (
+            isinstance(maximum_count, float) and not maximum_count.is_integer()
+        ):
             _error("max_notifications", "must be a positive integer")
         try:
             result["max_notifications"] = int(result.get("max_notifications", 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             _error("max_notifications", "must be a positive integer")
         if result["max_notifications"] < 1 or result["max_notifications"] > 10000:
             _error("max_notifications", "must be between 1 and 10000")
@@ -514,10 +517,13 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
         ]
     if "companion" in delivery:
         delivery["companion"] = _validate_companion(delivery["companion"])
-    # Legacy attribute and event filters may come from Python service calls.
-    # Reject data HA cannot write instead of corrupting the shared document.
+    validate_storage(result)
+    return result
+
+
+def validate_storage(result: dict[str, Any]) -> None:
+    """Verify the actual payload using the same JSON encoding constraints as HA."""
     try:
         json_bytes(result)
     except (TypeError, ValueError, OverflowError) as err:
         raise DefinitionError("definition", "must be JSON serializable") from err
-    return result

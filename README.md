@@ -705,6 +705,8 @@ The following details are mainly relevant to developers, contributors, or anyone
 
 Conditional Notifications stores its records in Home Assistant's versioned storage. Runtime listeners and timers are reconstructed when the config entry is loaded.
 
+If Home Assistant cannot write the store, check **Settings → System → Repairs** and the Home Assistant logs. Recent changes remain in memory and may be lost on restart. If a watch cannot save its occurrence count, it skips that send and releases the slot. The watch also skips resolution and expiry messages when it cannot save those changes. After correcting storage, save a watch to verify that the warning clears. This does not replay missed messages.
+
 The `conditional_notifications/history` WebSocket command still returns an array when no paging options are supplied. A `limit` of 1–200 or a cursor requests a page containing `items`, `total`, `next_cursor` and `reset`. Use `before` for older entries or `since` for newer ones, passing an event ID. The server applies ownership filters first. Replace cached rows when `reset` is true.
 
 Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Editing or deleting a record invalidates its previous listeners and pending duration callback.

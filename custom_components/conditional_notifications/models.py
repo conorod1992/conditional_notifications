@@ -65,10 +65,15 @@ def parse_duration(value: Any) -> timedelta:
 
 def duration_seconds(value: Any) -> float:
     """Return validated non-negative duration seconds."""
-    seconds = parse_duration(value).total_seconds()
-    if seconds < 0:
+    try:
+        interval = parse_duration(value)
+    except OverflowError as err:
+        raise ValueError("duration exceeds the supported time range") from err
+    if interval.days < 0:
         raise ValueError("duration cannot be negative")
-    return seconds
+    if interval > datetime.max - datetime.min:
+        raise ValueError("duration exceeds the supported time range")
+    return interval.total_seconds()
 
 
 def in_recurring_window(now: datetime, window: dict[str, Any] | None) -> bool:
@@ -276,6 +281,10 @@ class NotificationRecord:
         if cooldown and self.last_accepted_at:
             accepted_at = parse_datetime(self.last_accepted_at)
             assert accepted_at is not None
-            next_eligible = (accepted_at + timedelta(seconds=cooldown)).isoformat()
+            try:
+                next_eligible = (accepted_at + timedelta(seconds=cooldown)).isoformat()
+            except OverflowError:
+                # Even a valid persisted timestamp can be near datetime.max.
+                next_eligible = None
         result["next_eligible_at"] = next_eligible
         return result

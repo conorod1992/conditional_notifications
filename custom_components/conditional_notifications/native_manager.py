@@ -115,6 +115,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 DefinitionError,
                 HomeAssistantError,
                 KeyError,
+                OverflowError,
                 TypeError,
                 ValueError,
             ) as err:
