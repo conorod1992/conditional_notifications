@@ -216,8 +216,11 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             self._add_history(
                 record, "recovered", "Quarantined notification repaired; progress reset"
             )
-            await self.store.async_save()
-        self._broadcast("recovered", record, record.id)
+            cancelled = await self._async_save_published()
+        if self.store.records.get(record_id) is record:
+            self._broadcast("recovered", record, record.id)
+        if cancelled is not None:
+            raise cancelled
         return record.public_dict(dt_util.now())
 
     async def async_shutdown(self, *, save: bool = True) -> None:

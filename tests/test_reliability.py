@@ -1931,3 +1931,92 @@ async def test_invalid_hidden_targets_cannot_be_activated_or_restored(manager):
         record.id, {**record.definition, "delivery": corrected}, "admin", True
     )
     assert not manager.store.invalid_records and manager.store.records[record.id].enabled
+
+
+@pytest.mark.parametrize("clear_snapshots", [False, True])
+async def test_cancelled_history_clear_updates_other_panels(manager, clear_snapshots):
+    record = await create(manager)
+    await manager.async_trigger_now(record)
+    changes = []
+    manager.subscribe(changes.append)
+    async with manager.store._store._write_lock:
+        task = asyncio.create_task(
+            manager.async_clear_history(record.id, clear_snapshots=clear_snapshots)
+        )
+        await asyncio.sleep(0)
+        assert not manager.store.history
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    loaded = NotificationStore(manager.hass)
+    await loaded.async_load()
+    assert not loaded.history
+    assert bool(loaded.records[record.id].last_trigger) is not clear_snapshots
+    assert [change["event"] for change in changes] == [
+        "reloaded" if clear_snapshots else "history_cleared"
+    ]
+
+
+async def test_cancelled_recovery_updates_other_panels(manager):
+    original = await create(manager)
+    await manager.async_delete(original)
+    broken = original.as_dict()
+    broken["definition"]["triggers"] = []
+    manager.store.invalid_records.append(broken)
+    await manager.store.async_save()
+    changes = []
+    manager.subscribe(changes.append)
+    async with manager.store._store._write_lock:
+        task = asyncio.create_task(
+            manager.async_recover(original.id, original.definition, "admin", True)
+        )
+        for _ in range(20):
+            if manager.store.history[-1].event == "recovered":
+                break
+            await asyncio.sleep(0)
+        assert manager.store.history[-1].event == "recovered"
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    loaded = NotificationStore(manager.hass)
+    await loaded.async_load()
+    assert not loaded.invalid_records and original.id in loaded.records
+    assert [change["event"] for change in changes] == ["recovered"]
+    assert changes[0]["record"]["id"] == original.id
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+async def test_deleted_during_expiry_is_not_republished(manager, operation):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return OK
+
+    core.async_deliver.side_effect = hold
+    expiry = {
+        "expires_at": (dt_util.now() - timedelta(days=1)).isoformat(),
+        "notify_on_expiry": True,
+    }
+    if operation == "update":
+        change = manager.async_update(await create(manager), expiry)
+    else:
+        change = manager.async_create(
+            {"name": "Time", "title": "Time", "message": "End", "triggers": [SIGNAL], **expiry},
+            None,
+        )
+    events = []
+    manager.subscribe(events.append)
+    task = asyncio.create_task(change)
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        record = next(iter(manager.store.records.values()))
+        await manager.async_delete(record)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 3)
+    assert not manager.store.records and not on_disk(manager)
+    assert [item["event"] for item in events] == ["deleted"]
