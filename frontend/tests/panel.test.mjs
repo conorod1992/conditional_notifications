@@ -346,3 +346,16 @@ test("invalid persisted dates fail soft instead of crashing the editor", () => {
     }),
   );
 });
+
+test("limited counts use the same integer range as the backend", () => {
+  const definition = panel.newDefinition();
+  definition.repeat_policy = "limited";
+  for (const value of [0, 1.5, 10001, Infinity]) {
+    definition.max_notifications = value;
+    assert.match(panel.validate(definition).repeat, /whole number/);
+  }
+  for (const value of [1, 10000]) {
+    definition.max_notifications = value;
+    assert.equal(panel.validate(definition).repeat, undefined);
+  }
+});

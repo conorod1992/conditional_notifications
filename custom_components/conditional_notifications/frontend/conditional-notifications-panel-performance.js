@@ -504,27 +504,39 @@ class ConditionalNotificationsPanel extends BasePanel {
     if (!this.shadowRoot) return;
     const root = this.shadowRoot;
     if (this.editorSaving && this.editor) this.setEditorSavingState(true);
-    if (this.editor?.repairDelivery) {
+    for (const [field, originalValue] of [
+      ["delivery", this.editor?.repairDelivery],
+      ["definition", this.editor?.repairDefinition],
+    ]) {
+      if (!originalValue) continue;
+      const delivery = field === "delivery";
       const notice = document.createElement("section");
-      notice.className = "delivery-repair";
+      notice.className = `${field}-repair`;
       const title = document.createElement("h3");
-      title.textContent = "Check delivery settings";
+      title.textContent = delivery
+        ? "Check delivery settings"
+        : "Check watch settings";
       const note = document.createElement("p");
       note.textContent =
-        "Some saved destinations had an invalid format. Compare the original values below with the delivery fields before restoring the notification.";
+        "Some saved settings had an invalid format. Compare the original values below with the corrected fields before restoring the notification.";
       const original = document.createElement("pre");
       original.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere";
-      original.textContent = this.editor.repairDelivery;
+      original.textContent = originalValue;
       const label = document.createElement("label");
       label.className = "check";
       const review = document.createElement("input");
-      review.id = "review-delivery";
+      review.id = `review-${field}`;
       review.type = "checkbox";
-      review.checked = Boolean(this.editor.deliveryReviewed);
+      review.checked = Boolean(this.editor[`${field}Reviewed`]);
       review.addEventListener("change", () => {
-        this.editor.deliveryReviewed = review.checked;
+        this.editor[`${field}Reviewed`] = review.checked;
       });
-      label.append(review, "I reviewed the corrected delivery settings");
+      label.append(
+        review,
+        delivery
+          ? "I reviewed the corrected delivery settings"
+          : "I reviewed the corrected watch settings",
+      );
       notice.append(title, note, original, label);
       root.querySelector(".editor-body")?.prepend(notice);
     }

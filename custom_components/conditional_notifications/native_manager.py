@@ -190,16 +190,28 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             runtime = await self._async_prepare_runtime(record)
             if runtime is not None:
                 self._runtimes[record.id] = runtime
+            # Activation may itself persist an elapsed deadline. Publish the
+            # change as a single move before any writer can observe it.
+            self.store.invalid_records.remove(item)
+            reason = self.store.invalid_reasons.pop(record_id, None)
             self.store.records[record.id] = record
             try:
                 await self._async_finish_change(record, runtime)
             except BaseException:
-                self.store.records.pop(record.id, None)
-                if runtime := self._runtimes.pop(record.id, None):
-                    runtime.cancel()
+                if self.store.records.get(record_id) is record:
+                    if record.expiry_handled():
+                        # The expiry provider may already have accepted the send.
+                        self._broadcast("recovered", record, record_id)
+                    else:
+                        self.store.records.pop(record_id)
+                        if runtime := self._runtimes.pop(record_id, None):
+                            runtime.cancel()
+                        self.store.invalid_records.append(item)
+                        if reason is not None:
+                            self.store.invalid_reasons[record_id] = reason
+                        await self.store.async_save()
                 raise
-            self.store.invalid_records.remove(item)
-            self.store.invalid_reasons.pop(record_id, None)
+            self._require_current_record(record)
             self._add_history(
                 record, "recovered", "Quarantined notification repaired; progress reset"
             )

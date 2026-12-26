@@ -565,6 +565,9 @@ class ConditionalNotificationsPanel extends BasePanel {
     const submitted = this.editor;
     const definition = structuredClone(submitted.definition);
     this.errors = this.validate(definition);
+    if (this.editor.repairDefinition && !this.editor.definitionReviewed)
+      this.errors.definition =
+        "Review the corrected watch settings before restoring this watch.";
     if (this.editor.repairDelivery && !this.editor.deliveryReviewed)
       this.errors.delivery =
         "Review the corrected delivery settings before restoring this watch.";

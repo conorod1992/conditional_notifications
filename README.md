@@ -689,7 +689,7 @@ Reload the integration if necessary.
 
 ### A notification disappeared after reload
 
-The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. A successful repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
+The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. If a damaged field needs a new format, the editor shows the original value for comparison. Review the changes and correct or remove any incomplete rows before saving. A successful repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
 
 Malformed trigger or condition entries remain visible as incomplete fields that require correction. If delivery settings were malformed, compare the original values shown in the editor with the corrected destinations and confirm that you have reviewed them. The editor holds its submitted values while a save is pending.
 

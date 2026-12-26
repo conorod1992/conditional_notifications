@@ -22,7 +22,7 @@ const fmt = (value) => {
   }
 };
 const entityName = (id) =>
-  (id || "an entity")
+  String(id || "an entity")
     .split(".")
     .pop()
     .replaceAll("_", " ")
@@ -150,25 +150,58 @@ class ConditionalNotificationsPanel extends HTMLElement {
       entity_id: "",
       state: "",
     });
+    const normalizeEntity = (value) => {
+      if (
+        ["state", "numeric_state", "zone"].includes(value.type) &&
+        typeof value.entity_id !== "string"
+      )
+        value.entity_id = "";
+      if (value.type === "zone" && typeof value.zone_entity_id !== "string")
+        value.zone_entity_id = "";
+      return value;
+    };
+    const normalizeTrigger = (value) => {
+      if (object(value)) {
+        if (
+          typeof value.trigger === "string" ||
+          typeof value.platform === "string" ||
+          Array.isArray(value.triggers)
+        )
+          return value;
+        if (value.type === "named") {
+          if (typeof value.trigger_id !== "string") value.trigger_id = "";
+          return value;
+        }
+        if (["state", "numeric_state", "zone", "event"].includes(value.type))
+          return normalizeEntity(value);
+      }
+      // Keep damaged rows visible in HA's selector until explicitly fixed or removed.
+      return { type: "state", entity_id: "", to: "" };
+    };
     if (!Array.isArray(definition.conditions))
       definition.conditions = [missingCondition()];
-    definition.conditions = definition.conditions.map((value) =>
-      object(value) &&
-      (typeof value.condition === "string" ||
-        ["state", "numeric_state", "zone", "time"].includes(value.type))
-        ? value
-        : missingCondition(),
-    );
+    definition.conditions = definition.conditions.map((value) => {
+      if (!object(value)) return missingCondition();
+      if (typeof value.condition === "string") return value;
+      if (value.type === "time") {
+        if (typeof value.weekdays === "string")
+          value.weekdays = [value.weekdays];
+        if (value.weekdays !== undefined && !Array.isArray(value.weekdays))
+          return missingCondition();
+        return value;
+      }
+      return ["state", "numeric_state", "zone"].includes(value.type)
+        ? normalizeEntity(value)
+        : missingCondition();
+    });
     if (!Array.isArray(definition.triggers) || !definition.triggers.length)
       definition.triggers = defaults.triggers;
-    definition.triggers = definition.triggers.map((value) =>
-      object(value) ? value : { type: "state", entity_id: "", to: "" },
-    );
-    if (!definition.triggers.length) definition.triggers = defaults.triggers;
-    for (const trigger of [...definition.triggers, definition.resolve_when]) {
-      if (trigger?.type === "named" && typeof trigger.trigger_id !== "string")
-        trigger.trigger_id = "";
-    }
+    definition.triggers = definition.triggers.map(normalizeTrigger);
+    if (
+      definition.resolve_when !== null &&
+      definition.resolve_when !== undefined
+    )
+      definition.resolve_when = normalizeTrigger(definition.resolve_when);
     if (!object(definition.delivery))
       definition.delivery = { use_defaults: false };
     const delivery = definition.delivery;
@@ -202,6 +235,7 @@ class ConditionalNotificationsPanel extends HTMLElement {
           return item;
         });
       }
+      if (!options.url && !options.actions?.length) delete delivery.companion;
     }
     for (const field of ["name", "title", "message"]) {
       if (typeof definition[field] !== "string") definition[field] = "";
@@ -214,7 +248,11 @@ class ConditionalNotificationsPanel extends HTMLElement {
         ...window,
         start: typeof window.start === "string" ? window.start : "",
         end: typeof window.end === "string" ? window.end : "",
-        weekdays: Array.isArray(window.weekdays) ? window.weekdays : [],
+        weekdays: Array.isArray(window.weekdays)
+          ? window.weekdays
+          : typeof window.weekdays === "string"
+            ? [window.weekdays]
+            : [],
       };
     }
     return definition;
@@ -241,6 +279,33 @@ class ConditionalNotificationsPanel extends HTMLElement {
         null,
         2,
       );
+    }
+    if (this.editor.recovering) {
+      const original = record.definition;
+      if (
+        !original ||
+        typeof original !== "object" ||
+        Array.isArray(original)
+      ) {
+        this.editor.repairDefinition = JSON.stringify(
+          original ?? null,
+          null,
+          2,
+        );
+      } else {
+        const changed = Object.entries(original).filter(
+          ([field, value]) =>
+            field !== "delivery" &&
+            JSON.stringify(value) !==
+              JSON.stringify(this.editor.definition[field]),
+        );
+        if (changed.length)
+          this.editor.repairDefinition = JSON.stringify(
+            Object.fromEntries(changed),
+            null,
+            2,
+          );
+      }
     }
     this.editorScrollTop = 0;
     this.advancedOpen = false;
@@ -542,10 +607,19 @@ class ConditionalNotificationsPanel extends HTMLElement {
     if (!d.title?.trim()) errors.title = "Enter a title.";
     if (!d.message?.trim()) errors.message = "Enter a message.";
     if (
-      d.repeat_policy === "limited" &&
-      (!d.max_notifications || d.max_notifications < 1)
+      ["state", "numeric_state", "zone"].includes(d.resolve_when?.type) &&
+      !d.resolve_when.entity_id
     )
-      errors.repeat = "Enter a positive count.";
+      errors.resolution =
+        "Choose a resolution entity or turn off auto-resolution.";
+    if (
+      d.repeat_policy === "limited" &&
+      (!Number.isInteger(d.max_notifications) ||
+        d.max_notifications < 1 ||
+        d.max_notifications > 10000)
+    )
+      errors.repeat =
+        "Enter a positive count from 1 to 10000. Use a whole number.";
     if (
       d.expires_at &&
       d.available_from &&
@@ -597,8 +671,8 @@ class ConditionalNotificationsPanel extends HTMLElement {
       <div class="subhead"><strong>Trigger ${index + 1}</strong>${this.editor.definition.triggers.length > 1 ? `<button class="icon danger" data-remove-trigger="${index}" aria-label="Remove trigger">×</button>` : ""}</div>
       <label>Trigger type<select data-trigger-type="${index}">${["state", "numeric_state", "zone", "event", "named"].map((x) => `<option value="${x}" ${trigger.type === x ? "selected" : ""}>${x.replace("_", " ")}</option>`).join("")}</select></label>
       ${["state", "numeric_state", "zone"].includes(trigger.type) ? `<label>Entity<ha-entity-picker data-path="${p}.entity_id" data-value="${esc(trigger.entity_id || "")}"></ha-entity-picker></label>` : ""}
-      ${trigger.type === "state" ? `<div class="grid"><label>From (optional)<input data-path="${p}.from" value="${esc(trigger.from || "")}"></label><label>To<input data-path="${p}.to" value="${esc(trigger.to || "")}"></label></div><label>Minimum duration (seconds)<input type="number" min="0" data-path="${p}.for" value="${trigger.for || ""}"><small>Require the state to persist before it qualifies.</small></label>` : ""}
-      ${trigger.type === "numeric_state" ? `<div class="grid"><label>Above<input type="number" data-path="${p}.above" value="${trigger.above ?? ""}"></label><label>Below<input type="number" data-path="${p}.below" value="${trigger.below ?? ""}"></label></div>` : ""}
+      ${trigger.type === "state" ? `<div class="grid"><label>From (optional)<input data-path="${p}.from" value="${esc(trigger.from || "")}"></label><label>To<input data-path="${p}.to" value="${esc(trigger.to || "")}"></label></div><label>Minimum duration (seconds)<input type="number" min="0" data-path="${p}.for" value="${esc(trigger.for || "")}"><small>Require the state to persist before it qualifies.</small></label>` : ""}
+      ${trigger.type === "numeric_state" ? `<div class="grid"><label>Above<input type="number" data-path="${p}.above" value="${esc(trigger.above ?? "")}"></label><label>Below<input type="number" data-path="${p}.below" value="${esc(trigger.below ?? "")}"></label></div>` : ""}
       ${trigger.type === "zone" ? `<label>Zone<ha-entity-picker data-path="${p}.zone_entity_id" data-value="${esc(trigger.zone_entity_id || "zone.home")}" data-domain="zone"></ha-entity-picker></label><label>Event<select data-path="${p}.event"><option value="enter" ${trigger.event === "enter" ? "selected" : ""}>Enter</option><option value="leave" ${trigger.event === "leave" ? "selected" : ""}>Leave</option></select></label>` : ""}
       ${trigger.type === "event" ? `<label>Event type<input data-path="${p}.event_type" value="${esc(trigger.event_type || "")}"></label>` : ""}
       ${trigger.type === "named" ? `<label>Semantic trigger name<input data-path="${p}.trigger_id" value="${esc(trigger.trigger_id || "")}"></label>` : ""}
@@ -621,7 +695,7 @@ class ConditionalNotificationsPanel extends HTMLElement {
       <label>Condition type<select data-condition-type="${index}">${["state", "numeric_state", "zone", "time"].map((type) => `<option value="${type}" ${condition.type === type ? "selected" : ""}>${type.replace("_", " ")}</option>`).join("")}</select></label>
       ${["state", "numeric_state", "zone"].includes(condition.type) ? `<label>Entity<ha-entity-picker data-path="${p}.entity_id" data-value="${esc(condition.entity_id || "")}"></ha-entity-picker></label>` : ""}
       ${condition.type === "state" ? `<div class="grid"><label>Required state<input data-path="${p}.state" value="${esc(condition.state ?? "")}"></label><label>Attribute (optional)<input data-path="${p}.attribute" value="${esc(condition.attribute || "")}"></label></div><label class="check"><input type="checkbox" data-path="${p}.negate" ${condition.negate ? "checked" : ""}> State must not equal this value</label>` : ""}
-      ${condition.type === "numeric_state" ? `<div class="grid"><label>Above<input type="number" data-path="${p}.above" value="${condition.above ?? ""}"></label><label>Below<input type="number" data-path="${p}.below" value="${condition.below ?? ""}"></label></div><label>Attribute (optional)<input data-path="${p}.attribute" value="${esc(condition.attribute || "")}"></label>` : ""}
+      ${condition.type === "numeric_state" ? `<div class="grid"><label>Above<input type="number" data-path="${p}.above" value="${esc(condition.above ?? "")}"></label><label>Below<input type="number" data-path="${p}.below" value="${esc(condition.below ?? "")}"></label></div><label>Attribute (optional)<input data-path="${p}.attribute" value="${esc(condition.attribute || "")}"></label>` : ""}
       ${condition.type === "zone" ? `<label>Zone<ha-entity-picker data-path="${p}.zone_entity_id" data-value="${esc(condition.zone_entity_id || "zone.home")}" data-domain="zone"></ha-entity-picker></label>` : ""}
       ${condition.type === "time" ? `<div class="grid"><label>After (optional)<input type="time" data-path="${p}.after" value="${esc(condition.after || "")}"></label><label>Before (optional)<input type="time" data-path="${p}.before" value="${esc(condition.before || "")}"></label></div><fieldset class="weekdays"><legend>Weekdays (all if none selected)</legend>${weekdays.map((day) => `<label class="check"><input type="checkbox" data-condition-weekday="${index}" value="${day}" ${condition.weekdays?.includes(day) ? "checked" : ""}> ${day[0].toUpperCase() + day.slice(1, 3)}</label>`).join("")}</fieldset>` : ""}
       ${this.errors?.[`condition${index}`] ? `<div class="error">${esc(this.errors[`condition${index}`])}</div>` : ""}
@@ -687,9 +761,9 @@ class ConditionalNotificationsPanel extends HTMLElement {
           )
           .join(
             "",
-          )}</div>${d.repeat_policy === "limited" ? `<label>Maximum notifications<input type="number" min="1" data-path="max_notifications" value="${d.max_notifications ?? ""}"></label>` : ""}</section>
+          )}</div>${d.repeat_policy === "limited" ? `<label>Maximum notifications<input type="number" min="1" data-path="max_notifications" value="${esc(d.max_notifications ?? "")}"></label>` : ""}</section>
         <section><h3>Active period</h3><div class="grid"><label>Available from<input type="datetime-local" data-path="available_from" value="${this.dateTimeValue(d.available_from)}"><small>Your browser provides the local date and time picker.</small></label><label>Expires at<input type="datetime-local" data-path="expires_at" value="${this.dateTimeValue(d.expires_at)}"><small>Expiry is an absolute deadline and continues while paused or disabled.</small></label></div><label class="check"><input type="checkbox" data-path="notify_on_expiry" ${d.notify_on_expiry ? "checked" : ""}> Notify me if nothing qualifies before expiry</label>${d.notify_on_expiry ? `<div class="grid"><label>Expiry title<input data-path="expiry_title" value="${esc(d.expiry_title || `Expired: ${d.name}`)}"></label><label>Expiry message<input data-path="expiry_message" value="${esc(d.expiry_message || "No qualifying event occurred.")}"></label></div>` : ""}</section>
-        <details><summary>Advanced options</summary><div class="advanced"><div class="grid"><label>Cooldown (seconds)<input type="number" min="0" data-path="cooldown" value="${d.cooldown || ""}"><small>Minimum time after a notification before another is allowed.</small></label><label>Debounce (seconds)<input type="number" min="0" data-path="debounce" value="${d.debounce || ""}"><small>Ignore rapid repeated changes within this period.</small></label></div><label class="check"><input type="checkbox" data-path="match_current_state" ${d.match_current_state ? "checked" : ""}> Match the current state immediately when first created</label><label class="check"><input type="checkbox" id="recurring-toggle" ${d.active_window ? "checked" : ""}> Limit to a recurring local-time window</label>${d.active_window ? `<div class="grid"><label>Window starts<input type="time" data-path="active_window.start" value="${esc(d.active_window.start)}"></label><label>Window ends<input type="time" data-path="active_window.end" value="${esc(d.active_window.end)}"></label></div><label>Active weekdays<input id="weekdays" value="${esc(d.active_window.weekdays.join(", "))}"><small>Comma-separated weekdays. Overnight hours after midnight belong to the start day.</small></label>` : ""}<label class="check"><input type="checkbox" id="resolve-toggle" ${d.resolve_when ? "checked" : ""}> Auto-resolve when a state clears</label>${d.resolve_when ? `<div class="grid"><label>Resolution entity<ha-entity-picker data-path="resolve_when.entity_id" data-value="${esc(d.resolve_when.entity_id || "")}"></ha-entity-picker></label><label>Resolution state<input data-path="resolve_when.to" value="${esc(d.resolve_when.to || "off")}"></label></div><label class="check"><input type="checkbox" data-path="clear_on_resolve" ${d.clear_on_resolve !== false ? "checked" : ""}> Clear the tagged persistent notification when resolved</label>` : ""}<label class="check"><input type="checkbox" data-path="delivery.use_defaults" ${d.delivery?.use_defaults !== false ? "checked" : ""}> Use my notification defaults</label>${d.delivery?.use_defaults === false ? `<label class="check"><input type="checkbox" data-path="delivery.persistent_notification" ${d.delivery.persistent_notification ? "checked" : ""}> Persistent notification</label><label>Notify services<input id="notify-services" value="${esc((d.delivery.notify_services || []).join(", "))}"><small>For example: notify.mobile_app_conors_phone</small></label>` : ""}</div></details>
+        <details><summary>Advanced options</summary><div class="advanced"><div class="grid"><label>Cooldown (seconds)<input type="number" min="0" data-path="cooldown" value="${esc(d.cooldown || "")}"><small>Minimum time after a notification before another is allowed.</small></label><label>Debounce (seconds)<input type="number" min="0" data-path="debounce" value="${esc(d.debounce || "")}"><small>Ignore rapid repeated changes within this period.</small></label></div><label class="check"><input type="checkbox" data-path="match_current_state" ${d.match_current_state ? "checked" : ""}> Match the current state immediately when first created</label><label class="check"><input type="checkbox" id="recurring-toggle" ${d.active_window ? "checked" : ""}> Limit to a recurring local-time window</label>${d.active_window ? `<div class="grid"><label>Window starts<input type="time" data-path="active_window.start" value="${esc(d.active_window.start)}"></label><label>Window ends<input type="time" data-path="active_window.end" value="${esc(d.active_window.end)}"></label></div><label>Active weekdays<input id="weekdays" value="${esc(d.active_window.weekdays.join(", "))}"><small>Comma-separated weekdays. Overnight hours after midnight belong to the start day.</small></label>` : ""}<label class="check"><input type="checkbox" id="resolve-toggle" ${d.resolve_when ? "checked" : ""}> Auto-resolve when a state clears</label>${d.resolve_when ? `<div class="grid"><label>Resolution entity<ha-entity-picker data-path="resolve_when.entity_id" data-value="${esc(d.resolve_when.entity_id || "")}"></ha-entity-picker></label><label>Resolution state<input data-path="resolve_when.to" value="${esc(d.resolve_when.to || "off")}"></label></div><label class="check"><input type="checkbox" data-path="clear_on_resolve" ${d.clear_on_resolve !== false ? "checked" : ""}> Clear the tagged persistent notification when resolved</label>` : ""}<label class="check"><input type="checkbox" data-path="delivery.use_defaults" ${d.delivery?.use_defaults !== false ? "checked" : ""}> Use my notification defaults</label>${d.delivery?.use_defaults === false ? `<label class="check"><input type="checkbox" data-path="delivery.persistent_notification" ${d.delivery.persistent_notification ? "checked" : ""}> Persistent notification</label><label>Notify services<input id="notify-services" value="${esc((d.delivery.notify_services || []).join(", "))}"><small>For example: notify.mobile_app_conors_phone</small></label>` : ""}</div></details>
         <section class="preview">${this.previewMarkup(preview)}</section>
       </div><footer><button class="secondary" id="cancel-editor">Cancel</button><button class="primary" id="save-editor">${this.editor.id ? "Save changes" : "Create notification"}</button></footer>
     </div></div>`;

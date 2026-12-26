@@ -1643,3 +1643,67 @@ async def test_scheduled_start_updates_subscribers_without_waiting_for_a_trigger
     assert events[0]["record"]["notification_count"] == 0
     assert manager.store.history[-1].event == "created"
     core.async_deliver.assert_not_awaited()
+
+
+async def test_repair_never_persists_both_the_original_and_live_record(manager):
+    record = await create(manager)
+    broken = record.as_dict()
+    await manager.async_delete(record)
+    broken["definition"]["triggers"] = []
+    manager.store.invalid_records.append(broken)
+    manager.store.invalid_reasons[record.id] = "Invalid triggers"
+    await manager.store.async_save()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return OK
+
+    core.async_deliver.side_effect = hold
+    definition = {
+        **record.definition,
+        "expires_at": (dt_util.now() - timedelta(hours=1)).isoformat(),
+        "notify_on_expiry": True,
+    }
+    task = asyncio.create_task(manager.async_recover(record.id, definition, "admin", True))
+    await asyncio.wait_for(started.wait(), 3)
+    snapshot = json.loads(Path(manager.store._store.path).read_text())["data"]
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(snapshot["records"]) == 1 and snapshot["records"][0]["status"] == "expired"
+    assert not snapshot["invalid_records"] and not snapshot["invalid_reasons"]
+    assert manager.store.records[record.id].status == "expired"
+    assert not manager.store.invalid_records
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert manager.store.records[record.id].status == "expired"
+    core.async_deliver.assert_awaited_once()
+
+
+async def test_failed_activation_restores_the_original_repair_and_reason(manager, monkeypatch):
+    record = await create(manager)
+    broken = record.as_dict()
+    await manager.async_delete(record)
+    broken["definition"]["triggers"] = []
+    manager.store.invalid_records.append(broken)
+    manager.store.invalid_reasons[record.id] = "Invalid triggers"
+    await manager.store.async_save()
+
+    async def fail_activation(*args, **kwargs):
+        # A concurrent write may have captured the record during activation.
+        await manager.store.async_save()
+        raise HomeAssistantError("Cannot activate")
+
+    monkeypatch.setattr(manager, "_async_finish_change", fail_activation)
+    with pytest.raises(HomeAssistantError, match="Cannot activate"):
+        await manager.async_recover(record.id, record.definition, "admin", True)
+    assert record.id not in manager._runtimes
+    assert record.id not in manager.store.records
+    data = json.loads(Path(manager.store._store.path).read_text())["data"]
+    assert not data["records"]
+    assert data["invalid_records"] == [broken]
+    assert data["invalid_reasons"] == {record.id: "Invalid triggers"}

@@ -709,3 +709,88 @@ test("live History gets only changes and forgets cleared rows", async ({
     ),
   ).toBeUndefined();
 });
+
+test("repair keeps malformed trigger, condition and resolution rows editable", async ({
+  page,
+}) => {
+  await boot(page, {
+    quarantined: [
+      {
+        id: "broken",
+        name: "Door",
+        definition: definition({
+          triggers: [
+            { type: "state", entity_id: 12, to: "on" },
+            { type: "obsolete" },
+          ],
+          conditions: [{ type: "time", after: "09:00", weekdays: "monday" }],
+          resolve_when: "malformed",
+        }),
+      },
+    ],
+  });
+  await page.getByText("1 notification(s) need repair").click();
+  await page.getByRole("button", { name: "Inspect and repair" }).click();
+  await expect(page.locator("#save-editor")).toBeVisible();
+  await expect(page.locator(".definition-repair pre")).toContainText(
+    "obsolete",
+  );
+  const triggers = await page
+    .locator("#native-ha-triggers")
+    .evaluate((el) => el.value);
+  const conditions = await page
+    .locator("#native-ha-conditions")
+    .evaluate((el) => el.value);
+  expect(triggers).toHaveLength(2);
+  expect(triggers[0].entity_id).toBe("");
+  expect(conditions[0].weekday).toEqual(["mon"]);
+  await page.locator("#save-editor").click();
+  expect(
+    await page.evaluate(() =>
+      window.calls.some((c) => c.type.endsWith("/recover")),
+    ),
+  ).toBe(false);
+  await page.locator("#review-definition").check();
+  await page.locator("#save-editor").click();
+  expect(
+    await page.evaluate(() =>
+      window.calls.some((c) => c.type.endsWith("/recover")),
+    ),
+  ).toBe(false);
+  await emit(page, "native-ha-triggers", definition().triggers);
+  await emit(page, "native-ha-resolution", [
+    { trigger: "state", entity_id: "binary_sensor.door", to: "off" },
+  ]);
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  const saved = await page.evaluate(() =>
+    window.calls.find((c) => c.type.endsWith("/recover")),
+  );
+  expect(saved.definition.resolve_when.to).toBe("off");
+  expect(saved.definition.conditions[0].weekdays).toEqual(["monday"]);
+});
+
+test("repair lets the owner discard an invalid empty Companion configuration", async ({
+  page,
+}) => {
+  await boot(page, {
+    quarantined: [
+      {
+        id: "broken",
+        name: "Door",
+        definition: definition({
+          delivery: { use_defaults: true, companion: "invalid" },
+        }),
+      },
+    ],
+  });
+  await page.getByText("1 notification(s) need repair").click();
+  await page.getByRole("button", { name: "Inspect and repair" }).click();
+  await expect(page.locator(".delivery-repair pre")).toContainText("invalid");
+  await page.locator("#review-delivery").check();
+  await page.locator("#save-editor").click();
+  const saved = await page.evaluate(() =>
+    window.calls.find((c) => c.type.endsWith("/recover")),
+  );
+  expect(saved.definition.delivery).toEqual({ use_defaults: true });
+});
