@@ -133,3 +133,11 @@ test("cards advertise an explicit details action and no longer open the editor d
   assert.match(markup,/data-details-card="abc"/);
   assert.doesNotMatch(markup,/data-open=/);
 });
+
+
+test("a stopped watch on its last slot can resume waiting for resolution", () => {
+  const waiting = record({enabled:false, status:"error", remaining_notifications:0, active_occurrence:true});
+  assert.equal(panel.completed(waiting), false);
+  assert.match(panel.watchControl(waiting), /data-action="enable"/);
+  assert.equal(panel.watchControl({...waiting, active_occurrence:false}), "");
+});

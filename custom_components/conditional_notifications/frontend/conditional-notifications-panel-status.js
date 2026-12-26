@@ -162,6 +162,7 @@ class ConditionalNotificationsPanel extends BasePanel {
   completed(record) {
     return (
       !record.enabled &&
+      !record.active_occurrence &&
       ((record.definition?.repeat_policy === "once" &&
         record.notification_count > 0) ||
         record.remaining_notifications === 0)

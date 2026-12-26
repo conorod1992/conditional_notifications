@@ -624,7 +624,7 @@ History may include events such as:
 
 History is bounded by both age and a maximum record count. Age retention is also checked hourly while idle. The panel fetches the latest 200 visible records first. Search filters the loaded records. Select **Load more history** to include older entries. Details fetches up to 25 recent entries for the selected watch independently.
 
-Use **Inactive** to find watches that need attention. **Enable** resumes a disabled watch after a permissions or configuration problem has been corrected. **Re-arm** in Details starts a fresh cycle for a completed watch. Edit an expired watch's deadline to start watching again.
+Use **Inactive** to find watches that need attention. **Enable** resumes a disabled watch after a permissions or configuration problem has been corrected. It keeps the count and any pending resolution. Once a watch has used its last slot and finished resolving, use **Re-arm** in Details to start a fresh cycle. Edit an expired watch's deadline to start watching again.
 
 The optional `sensor.conditional_notifications_active` entity contains only small summary information. Conditional notification definitions are not stored in that entity's attributes or written into Recorder rows.
 

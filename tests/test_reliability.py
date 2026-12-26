@@ -1111,3 +1111,122 @@ async def test_title_only_edit_from_panel_preserves_progress(manager):
     # The panel fills in an empty conditions list when a service did not supply one.
     await manager.async_update(record, {**record.definition, "conditions": [], "title": "Renamed"})
     assert (record.enabled, record.notification_count) == (False, 1)
+
+
+@pytest.mark.parametrize("policy", ["once", "limited"])
+@pytest.mark.parametrize("operation", ["enable", "patch", "restore"])
+async def test_exhausted_watch_requires_explicit_rearm(manager, policy, operation):
+    record = await create(manager, repeat_policy=policy, max_notifications=1)
+    await manager.async_trigger_now(record)
+    if operation == "enable":
+        await manager.async_set_enabled(record, True)
+    elif operation == "patch":
+        await manager.async_update(record, {"enabled": True, "title": "New title"})
+    else:
+        # Old versions could persist a completed watch as enabled.
+        record.enabled = True
+        record.status = "watching"
+        await manager.async_shutdown()
+        await manager.async_initialize()
+        record = manager.store.records[record.id]
+    await manager.async_trigger_now(record)
+    assert core.async_deliver.await_count == 1
+    assert not record.enabled and record.notification_count == 1
+    assert not on_disk(manager)[0]["enabled"]
+    assert not manager._runtimes[record.id].ready
+    await manager.async_rearm(record)
+    await manager.async_trigger_now(record)
+    assert core.async_deliver.await_count == 2
+
+
+async def test_reenable_preserves_active_resolution_on_last_slot(manager):
+    record = await create(manager, repeat_policy="once", resolve_when=DOOR)
+    await manager.async_trigger_now(record)
+    assert record.active_occurrence
+    await manager.async_set_enabled(record, False)
+    await manager.async_set_enabled(record, True)
+    assert record.active_occurrence and record.enabled and record.status == "active"
+    manager.hass.states.async_set(DOOR["entity_id"], "on")
+    await manager.hass.async_block_till_done()
+    assert record.status == "resolved" and not record.enabled
+    assert core.async_deliver.await_count == 1
+
+
+async def test_stale_manual_trigger_waiting_for_lock_cannot_send_after_unload(manager):
+    record = await create(manager)
+    async with manager._lock(record.id):
+        pending = asyncio.create_task(manager.async_trigger_now(record))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        await manager.async_shutdown()
+    await pending
+    core.async_deliver.assert_not_awaited()
+    assert on_disk(manager)[0]["notification_count"] == 0
+
+
+@pytest.mark.parametrize("phase", ["test", "resolution", "expiry"])
+async def test_superseded_render_cannot_send_to_replacement_targets(manager, monkeypatch, phase):
+    record = await create(
+        manager,
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    if phase == "resolution":
+        await manager.async_trigger_now(record)
+        core.async_deliver.reset_mock()
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def render(*args):
+        entered.set()
+        await finish.wait()
+        return "Text for the original destination"
+
+    monkeypatch.setattr(core, "async_render", render)
+    if phase == "resolution":
+        operation = manager._async_resolve(record.id, record.revision, {"type": "state"})
+    elif phase == "expiry":
+        operation = manager._async_expire(record.id, record.revision)
+    else:
+        operation = manager.async_test(record)
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await manager.async_update(
+            record, {"delivery": {"use_defaults": False, "notify_entities": ["notify.new"]}}
+        )
+    finally:
+        finish.set()
+    if phase == "test":
+        with pytest.raises(core.RevisionConflict):
+            await task
+    else:
+        await task
+    core.async_deliver.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phase", ["expiry", "resolution"])
+async def test_waiting_transition_stops_at_shutdown(manager, phase):
+    record = await create(
+        manager,
+        expires_at=(dt_util.now() + timedelta(hours=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    if phase == "resolution":
+        await manager.async_trigger_now(record)
+        core.async_deliver.reset_mock()
+        operation = manager._async_resolve(record.id, record.revision, {"type": "state"})
+    else:
+        operation = manager._async_expire(record.id, record.revision)
+    async with manager._lock(record.id):
+        pending = asyncio.create_task(operation)
+        await asyncio.sleep(0)
+        assert not pending.done()
+        await manager.async_shutdown()
+        saved = on_disk(manager)
+    await pending
+    core.async_deliver.assert_not_awaited()
+    assert on_disk(manager) == saved

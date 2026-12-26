@@ -61,17 +61,13 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             await self._async_check_observation_access(record)
         except DefinitionError:
             async with self._lock(record.id):
-                if self.store.records.get(record.id) is not record or record.revision != revision:
+                if not self._revision_live(record, revision):
                     return False
                 self._stop_observation(record)
                 await self.store.async_save()
             self._broadcast("error", record, record.id)
             return False
-        return (
-            not self._is_shutting_down()
-            and self.store.records.get(record.id) is record
-            and record.revision == revision
-        )
+        return self._revision_live(record, revision)
 
     async def _async_validate_definition(self, definition: dict[str, Any]) -> dict[str, Any]:
         normalized = validate_definition(definition)
@@ -97,6 +93,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 normalized = await self._async_validate_definition(record.definition)
                 normalized.pop("enabled", None)
                 record.definition = normalized
+                previous = (record.enabled, record.paused, record.status)
+                self._reconcile_progress(record)
+                needs_save |= previous != (record.enabled, record.paused, record.status)
                 try:
                     await self._async_check_observation_access(record)
                 except DefinitionError:
@@ -104,7 +103,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                     # Do not attach triggers or expiry timers until access returns.
                     if record.enabled or (
                         record.status not in {"error", "expired"}
-                        and not self._completed_naturally(record)
+                        and not self._cycle_finished(record)
                     ):
                         self._stop_observation(record)
                         needs_save = True
