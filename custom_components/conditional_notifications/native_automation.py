@@ -4,15 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
-from collections.abc import Mapping
 from copy import deepcopy
-from datetime import datetime, timedelta
-from enum import Enum
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.core import Context, Event, HomeAssistant, State
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import condition as condition_helper
 from homeassistant.helpers import config_validation as cv
@@ -21,6 +17,7 @@ from homeassistant.helpers.condition import ConditionChecker
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from .snapshots import runtime_snapshot
 from .validation import DefinitionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -179,43 +176,6 @@ async def async_validate_native_definition(hass: HomeAssistant, definition: dict
             )
 
 
-def _plain_value(value: Any, depth: int = 0) -> Any:
-    """Convert HA runtime trigger payloads to durable JSON-like values."""
-    if depth > 12:
-        return "<maximum depth reached>"
-    if value is None or isinstance(value, str | int | bool):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, State):
-        return _plain_value(value.as_dict(), depth + 1)
-    if isinstance(value, Event):
-        return {
-            "event_type": value.event_type,
-            "data": _plain_value(value.data, depth + 1),
-            "origin": str(value.origin),
-            "time_fired": value.time_fired.isoformat(),
-            "context": _plain_value(value.context, depth + 1),
-        }
-    if isinstance(value, Context):
-        return {
-            "id": value.id,
-            "parent_id": value.parent_id,
-            "user_id": value.user_id,
-        }
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, timedelta):
-        return value.total_seconds()
-    if isinstance(value, Enum):
-        return _plain_value(value.value, depth + 1)
-    if isinstance(value, Mapping):
-        return {str(key): _plain_value(item, depth + 1) for key, item in value.items()}
-    if isinstance(value, list | tuple | set | frozenset):
-        return [_plain_value(item, depth + 1) for item in value]
-    return str(value)
-
-
 def normalize_native_trigger_context(
     hass: HomeAssistant,
     run_variables: dict[str, Any],
@@ -223,7 +183,7 @@ def normalize_native_trigger_context(
 ) -> dict[str, Any]:
     """Build the bounded trigger snapshot used by lifecycle/history/templates."""
     raw_trigger = run_variables.get("trigger", {})
-    trigger = _plain_value(raw_trigger)
+    trigger = runtime_snapshot(raw_trigger)
     if not isinstance(trigger, dict):
         trigger = {"value": trigger}
 
@@ -242,11 +202,9 @@ def normalize_native_trigger_context(
         else:
             trigger["friendly_name"] = str(platform).replace("_", " ").title()
 
-    extra_variables = {
-        key: _plain_value(value) for key, value in run_variables.items() if key != "trigger"
-    }
+    extra_variables = {key: value for key, value in run_variables.items() if key != "trigger"}
     if extra_variables:
-        trigger["variables"] = extra_variables
+        trigger["variables"] = runtime_snapshot(extra_variables)
     return trigger
 
 

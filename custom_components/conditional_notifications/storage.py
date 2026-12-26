@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 from .const import STORAGE_KEY, STORAGE_VERSION
@@ -42,7 +43,15 @@ class NotificationStore:
         self.history: list[HistoryItem] = []
 
     async def async_load(self) -> None:
-        data = await self._store.async_load() or {}
+        data = await self._store.async_load()
+        if data is None:
+            data = {}
+        if not isinstance(data, dict) or any(
+            not isinstance(data.get(key, []), list)
+            for key in ("records", "invalid_records", "history")
+        ):
+            # Never replace an unreadable document with an empty store.
+            raise HomeAssistantError("Invalid Conditional Notifications storage envelope")
         reasons = data.get("invalid_reasons")
         self.invalid_reasons = {
             key: value
@@ -77,6 +86,23 @@ class NotificationStore:
                 if not isinstance(item, dict):
                     raise ValueError("history item must be an object")
                 history_item = HistoryItem(**item)
+                if (
+                    not isinstance(history_item.details, dict)
+                    or not all(
+                        isinstance(value, str) and value
+                        for value in (
+                            history_item.id,
+                            history_item.notification_id,
+                            history_item.event,
+                            history_item.summary,
+                        )
+                    )
+                    or (
+                        history_item.owner_id is not None
+                        and not isinstance(history_item.owner_id, str)
+                    )
+                ):
+                    raise ValueError("invalid history fields")
                 if parse_datetime(history_item.timestamp) is None:
                     raise ValueError("history timestamp is required")
                 self.history.append(history_item)

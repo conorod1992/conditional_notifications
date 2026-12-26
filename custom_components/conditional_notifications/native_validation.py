@@ -33,6 +33,8 @@ def _validate_native_value(value: Any, path: str, depth: int, counter: list[int]
             )
         return
     if isinstance(value, int):
+        if not -(2**63) <= value < 2**64:
+            raise DefinitionError(path, "integer is outside the storage range")
         return
     if isinstance(value, float):
         if not math.isfinite(value):

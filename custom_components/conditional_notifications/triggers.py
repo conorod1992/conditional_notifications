@@ -15,6 +15,7 @@ from homeassistant.util import dt as dt_util
 from .conditions import is_unknown_state, numeric_matches, state_value, zone_matches
 from .const import DOMAIN
 from .security import NAMED_TRIGGER_ADMIN_SCOPE
+from .snapshots import runtime_snapshot
 
 
 def _subset(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
@@ -172,6 +173,7 @@ def attach_trigger(
     kind = definition["type"]
 
     def dispatch(context: dict[str, Any]) -> None:
+        context = runtime_snapshot(context)
         context["trigger_index"] = index
         context["type"] = kind
         context["timestamp"] = dt_util.now().isoformat()

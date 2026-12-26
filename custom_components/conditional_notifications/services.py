@@ -6,6 +6,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
@@ -89,7 +90,9 @@ def async_register_services(hass: HomeAssistant, manager: LifecycleNotificationM
     async def clear_history(call: ServiceCall) -> dict[str, Any]:
         user_id, is_admin = await _identity(hass, call)
         notification_id = call.data.get("notification_id")
-        if notification_id:
+        if notification_id is not None:
+            if not notification_id.strip():
+                raise ServiceValidationError("notification_id cannot be blank")
             record = manager.resolve(notification_id, user_id, is_admin)
             require_mutation_access(record, user_id, is_admin)
             notification_id = record.id

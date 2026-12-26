@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 import voluptuous as vol
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.json import json_bytes
 
 from .const import WEEKDAYS
 from .models import duration_seconds, parse_datetime
@@ -513,4 +514,10 @@ def validate_definition(data: dict[str, Any], *, partial: bool = False) -> dict[
         ]
     if "companion" in delivery:
         delivery["companion"] = _validate_companion(delivery["companion"])
+    # Legacy attribute and event filters may come from Python service calls.
+    # Reject data HA cannot write instead of corrupting the shared document.
+    try:
+        json_bytes(result)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise DefinitionError("definition", "must be JSON serializable") from err
     return result

@@ -26,6 +26,7 @@ from .conditions import (
 from .const import DEFAULT_OPTIONS, DOMAIN, EVENTS, SIGNAL_CHANGED
 from .delivery import async_clear, async_deliver, async_render
 from .models import HistoryItem, NotificationRecord, duration_seconds, parse_datetime, utc_iso
+from .snapshots import runtime_snapshot
 from .storage import NotificationStore
 from .triggers import RuntimeSubscriptions, attach_trigger
 from .validation import DefinitionError, validate_definition
@@ -242,12 +243,14 @@ class NotificationManager:
         summary: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        if not self.options.get("retain_content", True) and details:
-            details = {
-                key: value for key, value in details.items() if key not in {"title", "message"}
-            }
+        if details and not self.options.get("retain_content", True):
+            # Trigger attributes and provider errors can contain the message too.
+            summary_fields = ("phase", "occurrence", "runtime_reset")
+            details = {key: details[key] for key in summary_fields if key in details}
         self.store.add_history(
-            HistoryItem.create(record.id, event, summary, details, record.owner_id),
+            HistoryItem.create(
+                record.id, event, summary, runtime_snapshot(details), record.owner_id
+            ),
             days=int(self.options["history_retention_days"]),
             maximum=int(self.options["history_max_records"]),
         )
@@ -378,12 +381,16 @@ class NotificationManager:
             exact = [r for r in available if r.semantic_key and r.semantic_key == reference]
         if not exact:
             exact = [r for r in available if r.name.casefold() == reference.casefold()]
-        if not exact and entity_hint:
-            exact = [
+        if len(exact) > 1 and entity_hint:
+            # A hint may disambiguate exact candidates, never substitute a
+            # different notification for a misspelled or stale reference.
+            narrowed = [
                 r
-                for r in available
+                for r in exact
                 if any(t.get("entity_id") == entity_hint for t in r.definition.get("triggers", []))
             ]
+            if narrowed:
+                exact = narrowed
         if not exact:
             raise NotFound(f"No conditional notification matches '{reference}'")
         if len(exact) > 1:
@@ -889,7 +896,7 @@ class NotificationManager:
                     await self._async_persist_ignored(record, "Ignored by debounce")
                     return
                 record.last_trigger_at = now.isoformat()
-                record.last_trigger = trigger
+                record.last_trigger = runtime_snapshot(trigger)
                 cooldown = duration_seconds(record.definition.get("cooldown"))
                 last_accepted_at = parse_datetime(record.last_accepted_at)
                 if (
@@ -976,7 +983,7 @@ class NotificationManager:
                 current = self.store.records.get(record_id)
                 if not current or current.revision != revision:
                     return
-                current.last_delivery = results
+                current.last_delivery = runtime_snapshot(results)
                 if not delivered:
                     current.notification_count = max(0, current.notification_count - 1)
                     if current.last_accepted_at == accepted_at:
@@ -1212,11 +1219,16 @@ class NotificationManager:
 
     async def async_clear_history(self, notification_id: str | None = None) -> dict[str, Any]:
         before = len(self.store.history)
-        if notification_id:
+        if notification_id is not None:
+            if not notification_id.strip():
+                raise DefinitionError("notification_id", "cannot be blank")
             self.store.history = [
                 item for item in self.store.history if item.notification_id != notification_id
             ]
         else:
             self.store.history.clear()
+        removed = before - len(self.store.history)
         await self.store.async_save()
-        return {"removed": before - len(self.store.history)}
+        if removed:
+            self._broadcast("history_cleared", None, "")
+        return {"removed": removed}

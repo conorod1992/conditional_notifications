@@ -228,8 +228,10 @@ class ActionTool(_Tool):
             return await self.manager.async_delete(record)
         if action == "test":
             return await self.manager.async_test(record)
-        user_id, _ = await self.identity(hass, llm_context)
-        return await self.manager.async_duplicate(record, user_id, args.get("name"))
+        if action == "duplicate":
+            user_id, _ = await self.identity(hass, llm_context)
+            return await self.manager.async_duplicate(record, user_id, args.get("name"))
+        return {"error": "invalid_action", "message": "Unsupported notification action"}
 
 
 class ConditionalNotificationsAPI(llm.API):

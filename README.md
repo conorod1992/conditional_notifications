@@ -534,6 +534,8 @@ Create and update use the same definition format as the sidebar panel.
 
 Existing notifications can be referenced by their ID, semantic key, or exact name. If a reference could mean more than one notification, the integration returns possible matches rather than guessing.
 
+An entity hint in a conversation can narrow an ambiguous exact match. An unknown reference always fails, even when the hinted entity has just one watch. To clear a single watch’s history, supply its ID. Blank references are rejected. Only an administrator or internal automation can omit the reference to clear all history.
+
 ### `test` versus `trigger_now`
 
 These are deliberately different:
@@ -608,13 +610,15 @@ The optional `sensor.conditional_notifications_active` entity contains only smal
 
 Conditional Notifications uses Home Assistant's authenticated user identity.
 
-Normal users can see and manage only their own conditional notifications. Home Assistant administrators may manage all records.
+Normal users can manage their own conditional notifications. They can also view and duplicate shared system watches. Home Assistant administrators may manage all records.
 
 Observation permissions are checked again before accepting triggers, resolutions, and tests. If the owner loses access, the watch stops with an error before recording the new event. Restore the required permissions and re-enable the watch to resume observation.
 
 Browser and LLM requests use the authenticated Home Assistant user; they cannot simply provide a different owner ID.
 
-Actions called internally without a Home Assistant user context create shared/system-owned records.
+Actions and voice requests without a Home Assistant user context create shared system-owned records. Unidentified voice requests can manage shared watches. Only expose this API to trusted agents and satellites. Shared definitions and their retained history are visible to signed-in users while the watch exists.
+
+Turning off content retention omits rendered content, trigger payloads, condition values and provider errors from new history entries. It does not erase existing history or the latest trigger and delivery details on each watch. Runtime snapshots are bounded in size. Unsupported event objects are replaced with a placeholder so they cannot prevent other watches from being saved.
 
 Diagnostics contain only limited aggregate information and preferences. They do not include full conditional-notification definitions, notification content, tokens, or webhook IDs.
 
