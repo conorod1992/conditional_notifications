@@ -413,7 +413,7 @@ Modern Home Assistant `notify` entities are supported using `notify.send_message
 
 Assist satellite entities can be selected for voice announcements. They receive the message through `assist_satellite.announce`; the title is not spoken.
 
-The editor preview lists the effective destinations and warns if the owner has no usable target. It cannot verify that a device is online. Each distinct target within a channel is tried once, even if it is listed more than once. A failed channel does not prevent delivery to the others.
+The editor preview lists the effective destinations and warns if the owner has no usable target. It cannot verify that a device is online. Each distinct target within a channel is tried once. For example, `mobile_app_phone` and `notify.MOBILE_APP_PHONE` refer to the same service. New or changed custom service names must match Home Assistant’s service format. If an older watch contains a malformed service name, its other channels keep working while you correct it. A failed channel does not prevent delivery to the others.
 
 ### Companion App options
 

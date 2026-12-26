@@ -30,7 +30,7 @@ from .native_security import async_validate_native_observation_access
 from .native_validation import validate_definition
 from .security import async_validate_observation_access
 from .triggers import RuntimeSubscriptions, attach_trigger
-from .validation import DefinitionError
+from .validation import DefinitionError, validate_service_targets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -183,6 +183,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if owner_id is not None and (not isinstance(owner_id, str) or not owner_id.strip()):
                 raise DefinitionError("owner_id", "cannot restore a watch with an invalid owner")
             normalized = await self._async_validate_definition_for_owner(definition, owner_id)
+            validate_service_targets(normalized)
             record = NotificationRecord.create(normalized, owner_id)
             record.id = record_id
             record.enabled = bool(normalized.pop("enabled", True))

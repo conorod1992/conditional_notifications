@@ -15,6 +15,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from .const import DOMAIN
 from .models import NotificationRecord, parse_datetime
+from .validation import notify_service_id
 
 DELIVERY_TIMEOUT_SECONDS = 30
 _RESTRICTED_TEMPLATES = ImmutableSandboxedEnvironment(undefined=StrictUndefined)
@@ -67,9 +68,7 @@ def merge_delivery(defaults: dict[str, Any], override: dict[str, Any]) -> dict[s
     if "notify_services" in delivery:
         # HA accepts both mobile_app_phone and notify.mobile_app_phone.
         delivery["notify_services"] = list(
-            dict.fromkeys(
-                name if "." in name else f"notify.{name}" for name in delivery["notify_services"]
-            )
+            dict.fromkeys(notify_service_id(name) for name in delivery["notify_services"])
         )
     return delivery
 
@@ -155,8 +154,8 @@ async def async_deliver(
             }
         ]
     context, owner_is_admin = identity
-    entity_payload = {"title": title, "message": message}
-    service_payload = _notify_payload(title, message, delivery)
+    # HA adds the target to the service event payload, and providers can
+    # change nested Companion data. Give every call its own payload.
     results: list[dict[str, Any]] = []
     notification_id = f"{DOMAIN}_{record.id}"
     if test:
@@ -182,7 +181,7 @@ async def async_deliver(
                 hass,
                 "notify",
                 "send_message",
-                entity_payload,
+                {"title": title, "message": message},
                 target={"entity_id": entity_id},
                 context=context,
             )
@@ -219,7 +218,7 @@ async def async_deliver(
                 hass,
                 "notify",
                 service_name,
-                service_payload,
+                _notify_payload(title, message, delivery),
                 context=context,
             )
             return {"channel": f"notify.{service_name}", "success": True}

@@ -794,3 +794,54 @@ test("repair lets the owner discard an invalid empty Companion configuration", a
   );
   expect(saved.definition.delivery).toEqual({ use_defaults: true });
 });
+
+test("a broken custom service can be corrected without losing the watch", async ({
+  page,
+}) => {
+  await boot(page, { records: [record()], admin: true });
+  await page.locator('[data-edit="one"]').click();
+  await page.locator('[data-path="delivery.use_defaults"]').uncheck();
+  const field = page.locator("#mobile-app-services");
+  await field.fill("notify.");
+  await field.blur();
+  await expect(page.locator(".preview")).toContainText(/invalid.*service/i);
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".editor-error-summary")).toContainText(/service/i);
+  expect(
+    await page.evaluate(() =>
+      window.calls.some((c) => c.type.endsWith("/update")),
+    ),
+  ).toBe(false);
+  await field.fill("mobile_app_lab, notify.MOBILE_APP_LAB");
+  await field.blur();
+  await expect(page.locator(".preview")).toContainText("notify.mobile_app_lab");
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      () => window.calls.filter((c) => c.type.endsWith("/update")).length,
+    ),
+  ).toBe(1);
+});
+
+test("editing a title keeps the working targets of an old mixed service list", async ({
+  page,
+}) => {
+  const delivery = {
+    use_defaults: false,
+    notify_services: ["notify.", "mobile_app_lab"],
+    persistent_notification: true,
+  };
+  await boot(page, { records: [record("one", { delivery })], admin: true });
+  await page.locator('[data-edit="one"]').click();
+  await expect(page.locator(".preview")).toContainText(/invalid.*service/i);
+  await expect(page.locator(".preview")).toContainText("notify.mobile_app_lab");
+  await page.locator('[data-path="title"]').fill("Updated");
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  const changes = await page.evaluate(
+    () => window.calls.find((c) => c.type.endsWith("/update")).changes,
+  );
+  expect(changes.title).toBe("Updated");
+  expect(changes.delivery).toEqual(delivery);
+});

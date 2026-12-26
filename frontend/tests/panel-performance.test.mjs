@@ -112,3 +112,23 @@ test("delivery preview distinguishes inherited, unavailable and deduplicated tar
     "notify.a",
   );
 });
+
+test("delivery preview matches Home Assistant service casing and ignores malformed names", () => {
+  const definition = {
+    delivery: {
+      use_defaults: false,
+      notify_services: ["Phone", "notify.PHONE", "notify.phone"],
+    },
+  };
+  assert.deepEqual(effectiveDelivery(definition, {}, true), {
+    destinations: "notify.phone",
+  });
+  definition.delivery.notify_services = [
+    "notify.",
+    "Bad service",
+    "notify.too.many",
+  ];
+  const preview = effectiveDelivery(definition, {}, true);
+  assert.equal(preview.destinations, "None");
+  assert.match(preview.warning, /invalid.*service/i);
+});

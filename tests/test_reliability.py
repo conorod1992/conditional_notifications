@@ -1801,3 +1801,133 @@ async def test_cancelled_waiting_writer_cannot_leave_a_published_watch_unsaved(m
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 3)
     assert on_disk(manager)[0]["definition"]["title"] == "After"
+
+
+@pytest.mark.parametrize("defaults", [False, True])
+async def test_notify_service_aliases_call_the_real_ha_registry_once(manager, defaults):
+    calls = []
+
+    async def receive(call):
+        calls.append(call.service)
+
+    manager.hass.services.async_register("notify", "mobile_app_lab", receive)
+    targets = {
+        "notify_services": ["Mobile_App_Lab", "notify.mobile_app_lab", "notify.MOBILE_APP_LAB"]
+    }
+    record = await create(
+        manager, delivery={"use_defaults": defaults, **({} if defaults else targets)}
+    )
+    result = await delivery.async_deliver(manager.hass, record, "Alert", "Lab", targets)
+    assert calls == ["mobile_app_lab"]
+    assert result == [{"channel": "notify.mobile_app_lab", "success": True}]
+
+
+async def test_concurrent_notify_targets_have_independent_ha_service_events(manager):
+    events = []
+    calls = []
+
+    async def receive(call):
+        calls.append(call.data["entity_id"])
+
+    async def observe(event):
+        if event.data.get("domain") == "notify":
+            events.append(event.data["service_data"])
+
+    manager.hass.services.async_register("notify", "send_message", receive)
+    remove = manager.hass.bus.async_listen("call_service", observe)
+    targets = ["notify.kitchen", "notify.hall"]
+    try:
+        record = await create(manager, delivery={"use_defaults": False, "notify_entities": targets})
+        result = await delivery.async_deliver(manager.hass, record, "Alert", "Lab", {})
+        await manager.hass.async_block_till_done()
+    finally:
+        remove()
+    assert all(row["success"] for row in result)
+    assert sorted(calls) == sorted(targets)
+    assert sorted(data["entity_id"] for data in events) == sorted(targets)
+
+
+async def test_each_mobile_service_receives_independent_companion_buttons(manager):
+    received = {}
+
+    async def receive(call):
+        actions = call.data["data"]["actions"]
+        received[call.service] = actions[0]["title"]
+        actions[0]["title"] = "Already handled"
+
+    for target in ("alpha", "beta"):
+        manager.hass.services.async_register("notify", target, receive)
+    record = await create(
+        manager,
+        delivery={
+            "use_defaults": False,
+            "notify_services": ["alpha", "beta"],
+            "companion": {"actions": [{"title": "Open", "uri": "/lab"}]},
+        },
+    )
+    result = await delivery.async_deliver(manager.hass, record, "Alert", "Lab", {})
+    assert all(row["success"] for row in result)
+    assert received == {"alpha": "Open", "beta": "Open"}
+
+
+@pytest.mark.parametrize(
+    "target", ["", " ", "notify.", "notify.phone.one", "mobile app lab", "mobile_app_lab\n"]
+)
+async def test_reject_malformed_custom_service_before_publish(manager, target):
+    invalid = {"use_defaults": False, "notify_services": [target]}
+    with pytest.raises(DefinitionError) as err:
+        await create(manager, delivery=invalid)
+    assert err.value.field == "delivery.notify_services"
+    assert not manager.store.records
+    record = await create(manager)
+    with pytest.raises(DefinitionError):
+        await manager.async_update(record, {"delivery": invalid})
+    assert record.revision == 1
+    assert record.definition["delivery"] == {"use_defaults": True}
+
+
+async def test_old_watch_with_an_invalid_service_keeps_its_working_channels(manager):
+    record = await create(manager)
+    record.definition["delivery"] = {
+        "use_defaults": False,
+        "notify_services": ["notify.", "mobile_app_lab"],
+        "persistent_notification": True,
+    }
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    restored = manager.store.records[record.id]
+    await manager.async_update(restored, {"title": "New title"})
+    assert restored.definition["delivery"] == record.definition["delivery"]
+    assert restored.enabled and not manager.store.invalid_records
+
+    received = []
+
+    async def receive(call):
+        received.append(call.service)
+
+    manager.hass.services.async_register("notify", "mobile_app_lab", receive)
+    results = await delivery.async_deliver(manager.hass, restored, "Alert", "Lab", {})
+    assert received == ["mobile_app_lab"]
+    by_channel = {row["channel"]: row["success"] for row in results}
+    assert by_channel["notify.mobile_app_lab"] and not by_channel["notify."]
+
+
+async def test_invalid_hidden_targets_cannot_be_activated_or_restored(manager):
+    invalid = {"use_defaults": True, "notify_services": ["notify."]}
+    record = await create(manager, delivery=invalid)
+    custom = {**invalid, "use_defaults": False}
+    with pytest.raises(DefinitionError, match="notify service"):
+        await manager.async_update(record, {"delivery": custom})
+    assert record.definition["delivery"]["use_defaults"]
+    broken = record.as_dict()
+    await manager.async_delete(record)
+    broken["definition"]["delivery"] = custom
+    manager.store.invalid_records.append(broken)
+    with pytest.raises(DefinitionError, match="notify service"):
+        await manager.async_recover(record.id, broken["definition"], "admin", True)
+    assert manager.store.invalid_records == [broken] and not manager.store.records
+    corrected = {**custom, "notify_services": ["Notify.Mobile_App_Lab"]}
+    await manager.async_recover(
+        record.id, {**record.definition, "delivery": corrected}, "admin", True
+    )
+    assert not manager.store.invalid_records and manager.store.records[record.id].enabled

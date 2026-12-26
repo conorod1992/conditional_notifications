@@ -34,7 +34,7 @@ from .reservations import DeliveryReservations
 from .snapshots import runtime_snapshot
 from .storage import NotificationStore
 from .triggers import RuntimeSubscriptions, attach_trigger
-from .validation import DefinitionError, validate_definition
+from .validation import DefinitionError, validate_definition, validate_service_targets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -570,6 +570,7 @@ class NotificationManager:
         self, definition: dict[str, Any], owner_id: str | None
     ) -> dict[str, Any]:
         normalized = await self._async_validate_definition_for_owner(definition, owner_id)
+        validate_service_targets(normalized)
         record = NotificationRecord.create(normalized, owner_id)
         record.enabled = bool(normalized.pop("enabled", True))
         if not record.enabled:
@@ -634,6 +635,7 @@ class NotificationManager:
                     merged[key] = value
             merged["name"] = changes.get("name", record.name)
             normalized = await self._async_validate_definition_for_owner(merged, record.owner_id)
+            validate_service_targets(normalized, record.definition)
             requested_enabled = bool(normalized.pop("enabled", record.enabled))
             semantic_change = self._definition_is_semantic_change(record.definition, normalized)
             naturally_completed = self._completed_naturally(record)

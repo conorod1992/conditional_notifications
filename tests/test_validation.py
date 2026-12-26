@@ -34,6 +34,22 @@ def test_minimal_definition_is_normalized():
         ({"name": ""}, "name"),
         ({"triggers": []}, "triggers"),
         ({"match": "all"}, "match"),
+        ({"match": []}, "match"),
+        ({"repeat_policy": {}}, "repeat_policy"),
+        ({"triggers": [{"type": []}]}, "triggers.0.type"),
+        ({"conditions": [{"type": {}}]}, "conditions.0.type"),
+        (
+            {
+                "resolve_when": {
+                    "type": "zone",
+                    "entity_id": "person.x",
+                    "zone_entity_id": "zone.home",
+                    "event": [],
+                }
+            },
+            "resolve_when.event",
+        ),
+        ({"delivery": {"companion": {"url": "https://[broken"}}}, "delivery.companion.url"),
         ({"repeat_policy": "sometimes"}, "repeat_policy"),
         ({"repeat_policy": "limited", "max_notifications": 0}, "max_notifications"),
         ({"repeat_policy": "limited", "max_notifications": 1.5}, "max_notifications"),

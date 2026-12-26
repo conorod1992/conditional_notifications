@@ -32,19 +32,26 @@ export function effectiveDelivery(definition, preferences, canUseServices) {
     ...(delivery.notify_entities || []).filter(Boolean),
     ...(delivery.assist_satellites || []).filter(Boolean),
   ]);
-  const services = (delivery.notify_services || []).filter(Boolean);
+  const { names, invalid } = BasePanel.serviceTargets(delivery);
   if (canUseServices) {
-    for (const name of services)
-      targets.add(name.includes(".") ? name : `notify.${name}`);
+    for (const name of names) targets.add(name);
   }
   const summary = { destinations: [...targets].join(", ") || "None" };
   if (!targets.size) {
-    summary.warning = services.length
+    summary.warning = names.size
       ? "No usable delivery target. Legacy services require an administrator-owned watch. Choose a notify entity or a persistent notification."
       : "No delivery target is configured. Choose a destination or change the defaults.";
-  } else if (services.length && !canUseServices) {
+  } else if (names.size && !canUseServices) {
     summary.warning =
       "Legacy services require an administrator-owned watch. Other selected channels can still deliver.";
+  }
+  if (invalid) {
+    summary.warning = [
+      "Invalid notify service name. Check the service targets.",
+      summary.warning,
+    ]
+      .filter(Boolean)
+      .join(" ");
   }
   return summary;
 }

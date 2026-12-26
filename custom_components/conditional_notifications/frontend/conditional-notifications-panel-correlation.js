@@ -58,6 +58,20 @@ class ConditionalNotificationsPanel extends BasePanel {
     );
   }
 
+  static serviceTargets(delivery) {
+    const names = new Set();
+    let invalid = false;
+    for (const raw of delivery.notify_services || []) {
+      const name = typeof raw === "string" ? raw.toLowerCase() : "";
+      if (!/^(?:notify\.)?[a-z0-9]+(?:_[a-z0-9]+)*$/.test(name)) {
+        invalid = true;
+        continue;
+      }
+      names.add(name.includes(".") ? name : `notify.${name}`);
+    }
+    return { names, invalid };
+  }
+
   preview(definition) {
     const preview = super.preview(definition);
     if (definition.match === "all_within") {
@@ -76,9 +90,9 @@ class ConditionalNotificationsPanel extends BasePanel {
       const satelliteCount = (
         definition.delivery.assist_satellites || []
       ).filter(Boolean).length;
-      const legacyCount = (definition.delivery.notify_services || []).filter(
-        Boolean,
-      ).length;
+      const legacyCount = ConditionalNotificationsPanel.serviceTargets(
+        definition.delivery,
+      ).names.size;
       if (notifyCount)
         parts.push(
           `${notifyCount} notify target${notifyCount === 1 ? "" : "s"}`,
@@ -121,6 +135,18 @@ class ConditionalNotificationsPanel extends BasePanel {
         )
       ) {
         delete errors.delivery;
+      }
+      const old = this.editor?.original?.definition?.delivery;
+      if (
+        ConditionalNotificationsPanel.serviceTargets(definition.delivery)
+          .invalid &&
+        (this.editor?.recovering ||
+          old?.use_defaults !== false ||
+          JSON.stringify(old.notify_services) !==
+            JSON.stringify(definition.delivery.notify_services))
+      ) {
+        errors.delivery =
+          "Enter a valid service name such as notify.mobile_app_phone.";
       }
     }
     const options = definition.delivery?.companion;
