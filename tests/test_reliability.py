@@ -2020,3 +2020,103 @@ async def test_deleted_during_expiry_is_not_republished(manager, operation):
         await asyncio.wait_for(task, 3)
     assert not manager.store.records and not on_disk(manager)
     assert [item["event"] for item in events] == ["deleted"]
+
+
+@pytest.mark.parametrize("phase", ["expired", "resolved"])
+@pytest.mark.parametrize("during", ["write", "delivery"])
+async def test_cancelled_transition_finishes_local_cleanup(manager, monkeypatch, phase, during):
+    record = await create(
+        manager,
+        repeat_policy="once",
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    if phase == "resolved":
+        await manager.async_trigger_now(record)
+        core.async_deliver.reset_mock()
+        change = manager._async_resolve(record.id, record.revision, {"type": "state"})
+    else:
+        change = manager._async_expire(record.id, record.revision)
+
+    events = []
+    manager.subscribe(events.append)
+    clear = Mock()
+    monkeypatch.setattr(core, "async_clear", clear)
+    runtime = manager._runtimes[record.id]
+    started = asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    core.async_deliver.side_effect = hold
+    if during == "write":
+        async with manager.store._store._write_lock:
+            task = asyncio.create_task(change)
+            await asyncio.sleep(0)
+            assert record.status == phase
+            task.cancel()
+            await asyncio.sleep(0)
+    else:
+        task = asyncio.create_task(change)
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    assert on_disk(manager)[0]["status"] == phase
+    assert runtime.cancelled
+    if phase == "resolved":
+        clear.assert_called_once_with(manager.hass, record.id)
+    assert [item["event"] for item in events] == [phase]
+    assert events[0]["record"]["status"] == phase
+    assert core.async_deliver.await_count == int(during == "delivery")
+
+
+@pytest.mark.parametrize("during", ["render", "delivery"])
+@pytest.mark.parametrize("superseded_by", ["expiry", "next_cycle"])
+async def test_superseded_resolution(manager, monkeypatch, during, superseded_by):
+    record = await create(
+        manager,
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    await manager.async_trigger_now(record)
+    core.async_deliver.reset_mock()
+    events = []
+    manager.subscribe(events.append)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+        return "Text" if during == "render" else OK
+
+    if during == "render":
+        monkeypatch.setattr(core, "async_render", hold)
+    else:
+        core.async_deliver.side_effect = hold
+    task = asyncio.create_task(
+        manager._async_resolve(record.id, record.revision, {"type": "state"})
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if superseded_by == "expiry":
+            await manager._async_expire(record.id, record.revision)
+            expected = "expired"
+        else:
+            await manager.async_trigger_now(record)
+            await manager._async_resolve(record.id, record.revision, {"type": "state"})
+            assert record.notification_count == 2 and not record.active_occurrence
+            expected = "watching"
+        events.clear()
+        core.async_deliver.reset_mock()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 3)
+    assert record.status == on_disk(manager)[0]["status"] == expected
+    core.async_deliver.assert_not_awaited()
+    assert not events
