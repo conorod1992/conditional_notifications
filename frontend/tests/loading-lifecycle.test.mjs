@@ -417,3 +417,143 @@ test("a deleted shared watch invalidates cached history even when viewing anothe
   assert.deepEqual(context.history, []);
   assert.equal(context.historyLoaded, false);
 });
+
+test("a server reload supersedes an unfinished initial list and keeps live updates", async () => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const lists = [first, second];
+  const context = contextWith({
+    hass: { connection: connection(), callWS: () => lists.shift().promise },
+  });
+  const old = context.load();
+  context.applyLivePayload({ event: "reloaded" });
+  const replacement = context.refreshPromise || context.loadPromise;
+  context.applyLivePayload({
+    event: "updated",
+    record: { id: "a", revision: 3 },
+  });
+  second.resolve([{ id: "a", revision: 2 }]);
+  await replacement;
+  first.resolve([{ id: "a", revision: 1 }, { id: "old" }]);
+  await old;
+  assert.equal(context.loading, false);
+  assert.equal(context.loaded, true);
+  assert.deepEqual(context.records, [{ id: "a", revision: 3 }]);
+});
+
+test("a fresh bootstrap invalidates a late refresh on the same socket", async () => {
+  const old = Promise.withResolvers();
+  let requests = 0;
+  const context = contextWith({
+    loaded: true,
+    hass: {
+      connection: connection(),
+      callWS: () =>
+        requests++ ? Promise.resolve([{ id: "current" }]) : old.promise,
+    },
+  });
+  const stale = context.refresh();
+  await context.load(true);
+  old.resolve([{ id: "old" }]);
+  await stale;
+  assert.deepEqual(context.records, [{ id: "current" }]);
+});
+
+test("reconnect subscribes before the snapshot and releases the previous listener", async () => {
+  const list = Promise.withResolvers();
+  const listeners = new Set();
+  const context = contextWith({
+    loaded: true,
+    hass: {
+      connection: connection({
+        subscribeMessage: async (cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+      }),
+      callWS: () => list.promise,
+    },
+  });
+  await context.ensureSubscription();
+  const reconnected = context.handleConnectionReady();
+  for (const receive of listeners)
+    receive({ event: "created", record: { id: "new" } });
+  list.resolve([]);
+  await reconnected;
+  assert.equal(listeners.size, 1);
+  assert.deepEqual(context.records, [{ id: "new" }]);
+});
+
+test("an unavailable history page does not hide a successful list refresh", async () => {
+  const context = contextWith({
+    loaded: true,
+    records: [{ id: "old" }],
+    historyLoaded: true,
+    history: [{ id: "saved" }],
+    hass: {
+      connection: connection(),
+      callWS: async ({ type }) => {
+        if (type.endsWith("/history")) throw new Error("history offline");
+        return [{ id: "new" }];
+      },
+    },
+  });
+  await context.refresh();
+  assert.deepEqual(context.records, [{ id: "new" }]);
+  assert.deepEqual(context.history, [{ id: "saved" }]);
+  assert.match(context.toastMessage, /history offline/);
+});
+
+test("an immediately rejected socket call cannot leave a completed load promise cached", async () => {
+  let failed = true;
+  const context = contextWith({
+    hass: {
+      connection: connection(),
+      callWS: () => {
+        if (failed) throw new Error("offline");
+        return Promise.resolve([{ id: "retried" }]);
+      },
+    },
+  });
+  await context.load();
+  assert.match(context.loadError, /offline/);
+  failed = false;
+  await context.load();
+  assert.deepEqual(context.records, [{ id: "retried" }]);
+});
+
+test("synchronous disconnects during metadata and save stay retryable", async () => {
+  let failed = true;
+  const context = contextWith({
+    hass: {
+      connection: connection(),
+      callWS: ({ type }) => {
+        if (failed) throw new Error("offline");
+        if (type.endsWith("/preferences"))
+          return Promise.resolve({ loaded: true });
+        return Promise.resolve([]);
+      },
+    },
+    loadPanelMetadata: panel.loadPanelMetadata,
+    validate: () => ({}),
+    setEditorSavingState(value) {
+      this.editorSaving = value;
+    },
+    closeEditor() {
+      this.editor = null;
+    },
+    refresh: async () => {},
+    updatePreview() {},
+  });
+  await context.loadPanelMetadata();
+  assert.match(context.toastMessage, /offline/);
+  context.editor = { definition: { triggers: [] } };
+  await context.save();
+  assert.equal(context.editorSaving, false);
+  assert.ok(context.editor);
+  failed = false;
+  await context.loadPanelMetadata();
+  await context.save();
+  assert.deepEqual(context.preferences, { loaded: true });
+  assert.equal(context.editor, null);
+});

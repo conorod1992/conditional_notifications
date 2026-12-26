@@ -220,6 +220,7 @@ test("live record refresh does not replace an open editor", async () => {
     records: [],
     history: [],
     historyLoaded: true,
+    ensureHistoryLoaded: FinalPanel.prototype.ensureHistoryLoaded,
     hass: {
       callWS: async ({ type }) =>
         type.endsWith("/list") ? ["record"] : ["history"],

@@ -117,7 +117,7 @@ class ConditionalNotificationsPanel extends BasePanel {
         previous.is_admin !== value?.user?.is_admin)
     ) {
       // The same element can be reused after a sign-in or a permissions change.
-      this.clearLiveSubscription(true);
+      this.clearLiveSubscription();
       this.resetHistory();
       this.metadataPromise = this.loadPromise = this.refreshPromise = undefined;
       this.refreshGeneration = (this.refreshGeneration || 0) + 1;
@@ -139,8 +139,9 @@ class ConditionalNotificationsPanel extends BasePanel {
     // Permission and retention changes may have happened while offline.
     this.resetHistory();
     this.metadataPromise = undefined;
+    const ready = super.handleConnectionReady();
     if (this.tab === "history") void this.ensureHistoryLoaded();
-    return super.handleConnectionReady();
+    return ready;
   }
 
   preview(definition) {
@@ -165,6 +166,9 @@ class ConditionalNotificationsPanel extends BasePanel {
     if (!this.hass) return Promise.resolve();
     if (!force && this.loadPromise) return this.loadPromise;
 
+    // Both paths replace the same list. A new bootstrap owns all later updates.
+    this.refreshGeneration = (this.refreshGeneration || 0) + 1;
+    this.refreshPromise = undefined;
     const hass = this.hass;
     const connection = hass.connection;
     const generation = (this.loadGeneration || 0) + 1;
@@ -201,12 +205,12 @@ class ConditionalNotificationsPanel extends BasePanel {
         this.loading = false;
         this.loadError = errorMessage(error);
         this.render();
-      } finally {
-        if (this.pendingListUpdates === updates)
-          this.pendingListUpdates = undefined;
-        if (this.loadPromise === promise) this.loadPromise = undefined;
       }
-    })();
+    })().finally(() => {
+      if (this.pendingListUpdates === updates)
+        this.pendingListUpdates = undefined;
+      if (this.loadPromise === promise) this.loadPromise = undefined;
+    });
 
     this.loadPromise = promise;
     return promise;
@@ -214,24 +218,20 @@ class ConditionalNotificationsPanel extends BasePanel {
 
   refresh(force = false) {
     if (!this.hass) return Promise.resolve();
+    if (this.loadPromise) return force ? this.load(true) : this.loadPromise;
     if (!force && this.refreshPromise) return this.refreshPromise;
 
     const hass = this.hass;
     const connection = hass.connection;
     const generation = (this.refreshGeneration || 0) + 1;
     this.refreshGeneration = generation;
-    const historyGeneration = this.historyGeneration;
-    const history =
-      this.historyLoaded && !this.historyPromise ? historyRequest(this) : null;
     const updates = [];
     this.pendingListUpdates = updates;
 
     let promise;
     promise = (async () => {
       try {
-        const requests = [hass.callWS({ type: `${WS}/list` })];
-        if (history) requests.push(hass.callWS(history));
-        const results = await withTimeout(Promise.all(requests));
+        const records = await withTimeout(hass.callWS({ type: `${WS}/list` }));
         if (
           this.refreshGeneration !== generation ||
           this.hass?.connection !== connection
@@ -240,13 +240,12 @@ class ConditionalNotificationsPanel extends BasePanel {
 
         this.records = updates.reduce(
           (rows, update) => patchRecords(rows, update).records,
-          results[0],
+          records,
         );
         void this.loadPanelMetadata?.();
-        if (history && historyGeneration === this.historyGeneration)
-          applyHistoryPage(this, results[1], history);
         if (this.detailId) void this.loadDetailHistory(this.detailId);
         if (!this.editor) this.render();
+        if (this.historyLoaded) await this.ensureHistoryLoaded(true);
       } catch (error) {
         if (
           this.refreshGeneration === generation &&
@@ -256,12 +255,12 @@ class ConditionalNotificationsPanel extends BasePanel {
             `Couldn't refresh notifications: ${errorMessage(error)}`,
           );
         }
-      } finally {
-        if (this.pendingListUpdates === updates)
-          this.pendingListUpdates = undefined;
-        if (this.refreshPromise === promise) this.refreshPromise = undefined;
       }
-    })();
+    })().finally(() => {
+      if (this.pendingListUpdates === updates)
+        this.pendingListUpdates = undefined;
+      if (this.refreshPromise === promise) this.refreshPromise = undefined;
+    });
 
     this.refreshPromise = promise;
     return promise;
@@ -307,16 +306,16 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.showToast(`Couldn't load history: ${this.historyLoadError}`);
         }
         return this.history;
-      } finally {
-        if (this.historyPromise === promise) {
-          this.historyPromise = undefined;
-          if (this.historyGeneration === generation) {
-            this.historyLoading = false;
-            if (this.historyDirty) this.scheduleHistoryRefresh();
-          }
+      }
+    })().finally(() => {
+      if (this.historyPromise === promise) {
+        this.historyPromise = undefined;
+        if (this.historyGeneration === generation) {
+          this.historyLoading = false;
+          if (this.historyDirty) this.scheduleHistoryRefresh();
         }
       }
-    })();
+    });
 
     this.historyPromise = promise;
     return promise;
@@ -452,7 +451,7 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.subscriptionGeneration !== generation ||
           this.hass?.connection !== connection
         ) {
-          unsubscribe?.();
+          void this.releaseSubscription(unsubscribe);
           return undefined;
         }
         this.unsubscribe = unsubscribe;
@@ -462,11 +461,11 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.showToast(`Live updates unavailable: ${errorMessage(error)}`);
         }
         return undefined;
-      } finally {
-        if (this.subscriptionPromise === promise)
-          this.subscriptionPromise = undefined;
       }
-    })();
+    })().finally(() => {
+      if (this.subscriptionPromise === promise)
+        this.subscriptionPromise = undefined;
+    });
 
     this.subscriptionPromise = promise;
     return promise;
@@ -626,10 +625,11 @@ class ConditionalNotificationsPanel extends BasePanel {
     const connection = this.hass?.connection;
     if (!connection || this.metadataPromise) return this.metadataPromise;
     const promise = withTimeout(
-      Promise.all([
-        this.hass.callWS({ type: `${WS}/preferences` }),
-        this.hass.callWS({ type: `${WS}/quarantine` }),
-      ]),
+      Promise.all(
+        ["preferences", "quarantine"].map(async (endpoint) =>
+          this.hass.callWS({ type: `${WS}/${endpoint}` }),
+        ),
+      ),
     )
       .then(([preferences, quarantined]) => {
         if (

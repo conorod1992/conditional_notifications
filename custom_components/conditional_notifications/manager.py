@@ -891,6 +891,9 @@ class NotificationManager:
                 self._add_history(record, "error", record.last_ignored_reason)
                 await self.store.async_save()
             self._broadcast("error", record, record.id)
+        else:
+            if self._revision_live(record, runtime.revision):
+                self._broadcast("updated", record, record.id)
 
     async def async_rebuild(
         self,

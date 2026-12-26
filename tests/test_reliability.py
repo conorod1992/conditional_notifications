@@ -1624,3 +1624,22 @@ async def test_out_of_range_numeric_attribute_cannot_break_an_active_watch(manag
     manager.hass.states.async_set("sensor.level", "ok", {"load": 1})
     await manager.hass.async_block_till_done()
     assert not record.active_occurrence
+
+
+async def test_scheduled_start_updates_subscribers_without_waiting_for_a_trigger(
+    manager, monkeypatch
+):
+    available = dt_util.now() + timedelta(hours=1)
+    record = await create(manager, available_from=available.isoformat())
+    runtime = manager._runtimes[record.id]
+    events = []
+    manager.subscribe(events.append)
+    assert record.public_dict()["currently_active"] is False
+    monkeypatch.setattr(dt_util, "now", lambda: available + timedelta(seconds=1))
+    await manager._async_start_watching(record, runtime)
+    assert len(events) == 1
+    assert events[0]["notification_id"] == record.id
+    assert events[0]["record"]["currently_active"]
+    assert events[0]["record"]["notification_count"] == 0
+    assert manager.store.history[-1].event == "created"
+    core.async_deliver.assert_not_awaited()

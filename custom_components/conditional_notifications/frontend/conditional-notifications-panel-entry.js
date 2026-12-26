@@ -622,13 +622,13 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.render();
         }
         this.showToast(error.message || String(error));
-      } finally {
-        if (this._conditionalNotificationsSavePromise === promise) {
-          this._conditionalNotificationsSavePromise = undefined;
-        }
-        if (this.editor === submitted) this.setEditorSavingState?.(false);
       }
-    })();
+    })().finally(() => {
+      if (this._conditionalNotificationsSavePromise === promise) {
+        this._conditionalNotificationsSavePromise = undefined;
+      }
+      if (this.editor === submitted) this.setEditorSavingState?.(false);
+    });
     this._conditionalNotificationsSavePromise = promise;
     return promise;
   }
