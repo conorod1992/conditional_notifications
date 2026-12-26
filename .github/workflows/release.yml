@@ -22,13 +22,12 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
-      source_sha: ${{ steps.source.outputs.sha }}
+      source_sha: ${{ github.sha }}
     steps:
-      - name: Checkout main
+      - name: Checkout dispatched main commit
         uses: actions/checkout@v4
         with:
-          ref: main
-          fetch-depth: 0
+          ref: ${{ github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -41,62 +40,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_VERSION: ${{ inputs.version }}
         run: |
-          CURRENT_VERSION="$(python scripts/set_release_version.py --check)"
-          LATEST_TAG="$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || true)"
-          LATEST_VERSION="${LATEST_TAG#v}"
-          if [[ -z "$LATEST_VERSION" ]]; then
-            LATEST_VERSION="0.0.0"
-          fi
-
-          python - "$CURRENT_VERSION" "$TARGET_VERSION" "$LATEST_VERSION" <<'PY'
-          import re
-          import sys
-
-          current, target, latest = sys.argv[1:4]
-          pattern = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-          for label, value in (
-              ("tracked", current),
-              ("target", target),
-              ("latest published", latest),
-          ):
-              if not pattern.fullmatch(value):
-                  raise SystemExit(f"{label} version must use X.Y.Z format, got {value!r}")
-
-          def parts(value: str) -> tuple[int, int, int]:
-              return tuple(map(int, value.split(".")))
-
-          if parts(target) <= parts(latest):
-              raise SystemExit(
-                  f"Release version {target} must be newer than latest published {latest}"
-              )
-          if current not in {latest, target}:
-              raise SystemExit(
-                  "Tracked metadata must either match the latest published release "
-                  f"({latest}) or already be staged at the requested release ({target}); "
-                  f"found {current}"
-              )
-          PY
-
-          TAG="v$TARGET_VERSION"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists"
-            exit 1
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists"
-            exit 1
-          fi
-
+          python -m scripts.check_release_target
           echo "version=$TARGET_VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Capture immutable source commit
-        id: source
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=v$TARGET_VERSION" >> "$GITHUB_OUTPUT"
 
   validate:
     needs: prepare
     runs-on: ubuntu-latest
+    outputs:
+      tree: ${{ steps.stage.outputs.tree }}
     steps:
       - name: Checkout immutable release source
         uses: actions/checkout@v4
@@ -110,10 +62,14 @@ jobs:
           cache: pip
 
       - name: Stage and verify target version locally
+        id: stage
         run: |
           python scripts/set_release_version.py "${{ needs.prepare.outputs.version }}"
           python scripts/set_release_version.py --check
           git diff --check
+          git add custom_components/conditional_notifications/{const.py,manifest.json}
+          TREE="$(git write-tree)"
+          echo "tree=$TREE" >> "$GITHUB_OUTPUT"
 
       - name: Install test dependencies
         run: pip install -r requirements_test.txt
@@ -141,7 +97,7 @@ jobs:
           npm run build
 
       - name: Verify build is reproducible
-        run: git diff --exit-code -- . ':!custom_components/conditional_notifications/const.py' ':!custom_components/conditional_notifications/manifest.json'
+        run: git diff --exit-code
 
       - name: HACS validation
         uses: hacs/action@main
@@ -159,29 +115,27 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout main for finalization
+      - name: Checkout validated source
         uses: actions/checkout@v4
         with:
-          ref: main
-          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
-      - name: Refuse to release from a stale source commit
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Verify main and release target before writing
         env:
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-        run: |
-          git fetch origin main
-          MAIN_SHA="$(git rev-parse origin/main)"
-          if [[ "$MAIN_SHA" != "$SOURCE_SHA" ]]; then
-            echo "main moved from $SOURCE_SHA to $MAIN_SHA while release validation was running"
-            echo "No version commit or GitHub release has been created. Re-run Release from current main."
-            exit 1
-          fi
-          git checkout -B main origin/main
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
+        run: python -m scripts.check_release_target
 
       - name: Finalize synchronized release metadata
         id: release_commit
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          VALIDATED_TREE: ${{ needs.validate.outputs.tree }}
         run: |
           python scripts/set_release_version.py "$VERSION"
           python scripts/set_release_version.py --check
@@ -197,6 +151,12 @@ jobs:
             exit 1
           fi
 
+          TREE="$(git write-tree)"
+          if [[ "$TREE" != "$VALIDATED_TREE" ]]; then
+            echo "Release files differ from the validated tree"
+            exit 1
+          fi
+
           if git diff --cached --quiet; then
             echo "Release metadata is already at $VERSION"
           else
@@ -206,23 +166,17 @@ jobs:
             git push origin HEAD:main
           fi
 
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          SHA="$(git rev-parse HEAD)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_SHA: ${{ steps.release_commit.outputs.sha }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists"
-            exit 1
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists"
-            exit 1
-          fi
-
+          python -m scripts.check_release_target
           gh release create "$TAG" \
             --target "$RELEASE_SHA" \
             --title "$TAG" \
