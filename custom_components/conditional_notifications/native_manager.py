@@ -23,6 +23,7 @@ from .native_automation import (
     async_validate_native_definition,
     is_native_trigger,
     legacy_trigger_view,
+    normalize_native_trigger_context,
 )
 from .native_context import CURRENT_CONDITION_CHECKERS, CURRENT_TRIGGER
 from .native_security import async_validate_native_observation_access
@@ -90,7 +91,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 )
                 normalized.pop("enabled", None)
                 record.definition = normalized
+                previously_active = record.active_occurrence
                 await self.async_rebuild(record, prove_current_durations=True)
+                needs_save |= previously_active != record.active_occurrence
             except (
                 DefinitionError,
                 HomeAssistantError,
@@ -219,8 +222,51 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         accepted: Any,
     ) -> None:
         projected = legacy_trigger_view(definition)
-        if projected is not None:
+        if projected is None:
+            return
+        if not is_native_trigger(definition):
             super()._seed_current_duration(runtime, projected, index, accepted)
+            return
+
+        def native_duration(context: dict[str, Any]) -> None:
+            if variables := self._current_variables(runtime, definition, context, index):
+                accepted(
+                    normalize_native_trigger_context(self.hass, variables, index, definition),
+                    native_variables=variables,
+                )
+
+        super()._seed_current_duration(runtime, projected, index, native_duration)
+
+    def _current_variables(
+        self,
+        runtime: RuntimeSubscriptions | None,
+        source: dict[str, Any],
+        context: dict[str, Any],
+        index: int,
+    ) -> dict[str, Any] | None:
+        """Use the same trigger identity, live state and HA variables for current matches."""
+        state = self.hass.states.get(context["entity_id"])
+        if state is None or is_unknown_state(state.state):
+            return None
+        variables: dict[str, Any] = {
+            "trigger": {
+                **context,
+                "platform": context["type"],
+                "to_state": state,
+                "id": source.get("id", str(index)),
+                "idx": str(index),
+                "alias": source.get("alias"),
+            }
+        }
+        if runtime is not None and (script := runtime.native_variables.get(index)):
+            try:
+                variables.update(script.async_render(self.hass, variables))
+            except HomeAssistantError:
+                _LOGGER.warning(
+                    "Unable to render current-state variables for trigger %s", index, exc_info=True
+                )
+                return None
+        return variables
 
     def _resolution_duration_definition(self, record: NotificationRecord) -> dict[str, Any] | None:
         return legacy_trigger_view(record.definition.get("resolve_when", {}))
@@ -302,13 +348,19 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 context: dict[str, Any],
                 record_id: str = record.id,
                 revision: int = record.revision,
+                *,
+                native_variables: dict[str, Any] | None = None,
             ) -> None:
                 if (
                     runtime.ready
                     and not runtime.cancelled
                     and self._runtimes.get(record_id) is runtime
                 ):
-                    self._schedule_task(self._async_trigger(record_id, revision, context))
+                    self._schedule_task(
+                        self._async_trigger(
+                            record_id, revision, context, native_variables=native_variables
+                        )
+                    )
 
             if is_native_trigger(definition):
                 await async_attach_native_trigger(runtime, definition, index, accepted, record.name)
@@ -344,7 +396,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
 
             resolution_index = len(record.definition["triggers"])
             if is_native_trigger(resolve_definition):
-                await async_attach_native_resolution_trigger(
+                runtime.resolution_enabled = await async_attach_native_resolution_trigger(
                     runtime,
                     resolve_definition,
                     resolution_index,
@@ -353,11 +405,23 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 )
                 if runtime.cancelled:
                     return
+                if not runtime.resolution_enabled and record.active_occurrence:
+                    # Previously stored watches can be waiting on a disabled listener.
+                    record.active_occurrence = False
+                    record.enabled = not self._completed_naturally(record)
+                    record.status = "watching" if record.enabled else "disabled"
             else:
                 attach_trigger(runtime, resolve_definition, resolution_index, resolved)
         runtime.ready = True
 
-    async def _async_trigger(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
+    async def _async_trigger(
+        self,
+        record_id: str,
+        revision: int,
+        trigger: dict[str, Any],
+        *,
+        native_variables: dict[str, Any] | None = None,
+    ) -> None:
         """Apply correlation, then expose the final trigger to native conditions."""
         if self._is_shutting_down():
             return
@@ -382,7 +446,18 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if runtime is not None and runtime.revision == revision
             else {}
         )
-        trigger_token = CURRENT_TRIGGER.set(final_trigger)
+        # Native checkers can inspect HA State/Event objects and rendered run
+        # variables. Only the detached snapshot goes to storage and delivery.
+        condition_trigger = final_trigger
+        if native_variables:
+            condition_trigger = {
+                **final_trigger,
+                **native_variables.get("trigger", {}),
+                "variables": {
+                    key: value for key, value in native_variables.items() if key != "trigger"
+                },
+            }
+        trigger_token = CURRENT_TRIGGER.set(condition_trigger)
         checker_token = CURRENT_CONDITION_CHECKERS.set(checkers)
         try:
             await NotificationManager._async_trigger(self, record_id, revision, final_trigger)
@@ -448,22 +523,30 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 and not is_unknown_state(value)
                 and value == definition["to"]
             ):
-                await self._async_trigger(
-                    record.id,
-                    record.revision,
-                    {
-                        "type": "state",
-                        "trigger_index": index,
-                        "entity_id": definition["entity_id"],
-                        "friendly_name": state.attributes.get(
-                            "friendly_name", definition["entity_id"]
-                        ),
-                        "from_state": None,
-                        "to_state": value,
-                        "attribute": definition.get("attribute"),
-                        "timestamp": dt_util.now().isoformat(),
-                        "matched_current_state": True,
-                    },
-                )
+                context = {
+                    "type": "state",
+                    "trigger_index": index,
+                    "entity_id": definition["entity_id"],
+                    "friendly_name": state.attributes.get("friendly_name", definition["entity_id"]),
+                    "from_state": None,
+                    "to_state": value,
+                    "attribute": definition.get("attribute"),
+                    "timestamp": dt_util.now().isoformat(),
+                    "matched_current_state": True,
+                }
+                if is_native_trigger(source):
+                    variables = self._current_variables(
+                        self._runtimes.get(record.id), source, context, index
+                    )
+                    if variables is None:
+                        continue
+                    await self._async_trigger(
+                        record.id,
+                        record.revision,
+                        normalize_native_trigger_context(self.hass, variables, index, source),
+                        native_variables=variables,
+                    )
+                else:
+                    await self._async_trigger(record.id, record.revision, context)
                 if not correlated:
                     return

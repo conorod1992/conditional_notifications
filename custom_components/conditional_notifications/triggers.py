@@ -35,6 +35,8 @@ def _friendly(state: State | None, entity_id: str) -> str:
 
 
 def _state_match(definition: dict[str, Any], old: State | None, new: State | None) -> bool:
+    if new is not None and is_unknown_state(new.state):
+        return False
     old_value = state_value(old, definition.get("attribute"))
     new_value = state_value(new, definition.get("attribute"))
     if old_value == new_value:
@@ -99,6 +101,8 @@ class RuntimeSubscriptions:
         self.notification_id = notification_id
         self.revision = revision
         self.native_condition_checkers: dict[int, Any] = {}
+        self.native_variables: dict[int, Any] = {}
+        self.resolution_enabled = True
         self._unsubscribers: list[Callable[[], None]] = []
         self._duration: dict[int, Callable[[], None]] = {}
         self._guards: dict[int, Callable[[], None]] = {}
@@ -292,14 +296,26 @@ def attach_trigger(
         if kind == "event":
             if not _subset(definition.get("event_data", {}), event.data):
                 return
-            dispatch({"event_type": event.event_type, "event_data": dict(event.data)})
+            dispatch(
+                {
+                    "event_type": event.event_type,
+                    "event_data": dict(event.data),
+                    "friendly_name": event.event_type,
+                }
+            )
         elif event.data.get("trigger_id") == definition["trigger_id"]:
             if not _named_event_authorized(runtime, event):
                 return
             public_data = {
                 key: value for key, value in event.data.items() if key != NAMED_TRIGGER_ADMIN_SCOPE
             }
-            dispatch({"trigger_id": definition["trigger_id"], "event_data": public_data})
+            dispatch(
+                {
+                    "trigger_id": definition["trigger_id"],
+                    "event_data": public_data,
+                    "friendly_name": definition["trigger_id"],
+                }
+            )
 
     runtime.add(hass.bus.async_listen(event_type, event_received))
 

@@ -378,3 +378,51 @@ test("repairing a malformed condition cannot crash or silently remove the guard"
     ),
   ).toBe(false);
 });
+
+test("editing one selector row preserves the other legacy triggers and conditions on save", async ({
+  page,
+}) => {
+  const first = { type: "state", entity_id: "binary_sensor.a", to: "on" };
+  const second = { type: "state", entity_id: "binary_sensor.b", to: "on" };
+  const external = { type: "named", trigger_id: "guest" };
+  const condition = {
+    type: "state",
+    entity_id: "binary_sensor.c",
+    state: "on",
+  };
+  const other = {
+    type: "state",
+    entity_id: "binary_sensor.d",
+    state: "on",
+    negate: true,
+  };
+  await boot(page, {
+    records: [
+      record("one", {
+        triggers: [first, external, second],
+        conditions: [condition, other],
+        message: "State {{ trigger.to_state }}",
+      }),
+    ],
+  });
+  await page.locator('[data-edit="one"]').click();
+  const triggers = await page
+    .locator("#native-ha-triggers")
+    .evaluate((el) => el.value);
+  const conditions = await page
+    .locator("#native-ha-conditions")
+    .evaluate((el) => el.value);
+  triggers[0].to = "off";
+  conditions[0].state = "off";
+  await emit(page, "native-ha-triggers", triggers);
+  await expect(page.locator(".preview")).toContainText(
+    "trigger.to_state.state",
+  );
+  await emit(page, "native-ha-conditions", conditions);
+  await page.locator("#save-editor").click();
+  const changes = await page.evaluate(
+    () => window.calls.find((c) => c.type.endsWith("/update")).changes,
+  );
+  expect(changes.triggers).toEqual([triggers[0], external, second]);
+  expect(changes.conditions).toEqual([conditions[0], other]);
+});

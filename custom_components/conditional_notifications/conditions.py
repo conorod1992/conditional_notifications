@@ -31,10 +31,8 @@ def zone_matches(hass: HomeAssistant, zone_id: str, entity: Any) -> bool:
     return zone_condition(hass, zone, state)
 
 
-def _numeric_value(state: Any, attribute: str | None) -> float | None:
-    if state is None:
-        return None
-    raw = state.attributes.get(attribute) if attribute else state.state
+def numeric_value(state: Any, attribute: str | None) -> float | None:
+    raw = state_value(state, attribute)
     if raw is None or is_unknown_state(raw):
         return None
     try:
@@ -70,7 +68,8 @@ def _evaluate_native_condition(
 
     trigger = CURRENT_TRIGGER.get() or {}
     try:
-        result = checker.async_check(variables={"trigger": trigger})
+        variables = trigger.get("variables", {})
+        result = checker.async_check(variables={**variables, "trigger": trigger})
         passed = result is not False
         return passed, {"type": kind, "native": True, "passed": passed}
     except (ConditionError, HomeAssistantError, TemplateError, TypeError, ValueError) as err:
@@ -100,11 +99,7 @@ def async_evaluate_conditions(
         actual: Any = None
         if kind == "state":
             state = hass.states.get(definition["entity_id"])
-            actual = (
-                state.attributes.get(definition["attribute"])
-                if state and definition.get("attribute")
-                else (state.state if state else None)
-            )
+            actual = state_value(state, definition.get("attribute"))
             expected = definition["state"]
             known = actual is not None and not is_unknown_state(actual)
             passed = known and (
@@ -112,7 +107,7 @@ def async_evaluate_conditions(
             )
         elif kind == "numeric_state":
             state = hass.states.get(definition["entity_id"])
-            actual = _numeric_value(state, definition.get("attribute"))
+            actual = numeric_value(state, definition.get("attribute"))
             passed = numeric_matches(actual, definition)
         elif kind == "zone":
             try:
@@ -142,6 +137,6 @@ def async_evaluate_conditions(
 
 def state_value(state: Any, attribute: str | None) -> Any:
     """Extract a state or attribute safely."""
-    if state is None:
+    if state is None or (attribute and is_unknown_state(state.state)):
         return None
     return state.attributes.get(attribute) if attribute else state.state

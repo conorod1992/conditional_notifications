@@ -29,6 +29,7 @@ from .const import DEFAULT_OPTIONS, DOMAIN, EVENTS, SIGNAL_CHANGED
 from .delivery import DeliveryInterrupted, async_clear, async_deliver, async_render
 from .lifecycle_events import LifecycleEvents
 from .models import HistoryItem, NotificationRecord, duration_seconds, parse_datetime, utc_iso
+from .preview import preview_trigger
 from .reservations import DeliveryReservations
 from .snapshots import runtime_snapshot
 from .storage import NotificationStore
@@ -1042,7 +1043,10 @@ class NotificationManager:
                 sequence = group.reserve(record, now.isoformat())
                 record.qualifying_match_seen = True
                 record.last_ignored_reason = None
-                record.active_occurrence = bool(record.definition.get("resolve_when"))
+                runtime = self._runtimes.get(record.id)
+                record.active_occurrence = bool(record.definition.get("resolve_when")) and (
+                    runtime is None or runtime.resolution_enabled
+                )
                 record.status = "active" if record.active_occurrence else "triggered"
                 policy = record.definition["repeat_policy"]
                 completed = policy == "once" or (policy == "limited" and record.remaining() == 0)
@@ -1311,11 +1315,7 @@ class NotificationManager:
 
     async def async_test(self, record: NotificationRecord) -> dict[str, Any]:
         self._require_current_record(record)
-        trigger = record.last_trigger or {
-            "type": "test",
-            "friendly_name": "Test trigger",
-            "timestamp": dt_util.now().isoformat(),
-        }
+        trigger = record.last_trigger or preview_trigger(self.hass, record.definition)
         title = await async_render(self.hass, record.definition["title"], trigger, record)
         message = await async_render(self.hass, record.definition["message"], trigger, record)
         results = await async_deliver(
@@ -1329,6 +1329,7 @@ class NotificationManager:
         return {
             "id": record.id,
             "test": True,
+            "sample": not bool(record.last_trigger),
             "title": title,
             "message": message,
             "delivery": results,

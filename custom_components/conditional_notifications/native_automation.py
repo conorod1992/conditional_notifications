@@ -16,6 +16,7 @@ from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.condition import ConditionChecker
 from homeassistant.util import dt as dt_util
 
+from .conditions import is_unknown_state, numeric_value
 from .const import DOMAIN
 from .snapshots import runtime_snapshot
 from .validation import DefinitionError
@@ -66,6 +67,10 @@ def legacy_trigger_view(definition: dict[str, Any]) -> dict[str, Any] | None:
 
     if definition.get("enabled", True) is not True:
         return None
+    if any(field in definition for field in ("value_template", "not_from", "not_to")):
+        # HA alone can prove these predicates. Comparing the raw value can
+        # dismiss a notification whose transformed value is still out of range.
+        return None
 
     kind = trigger_kind(definition)
     if kind not in {"state", "numeric_state", "zone", "event"}:
@@ -74,6 +79,8 @@ def legacy_trigger_view(definition: dict[str, Any]) -> dict[str, Any] | None:
     result: dict[str, Any] = {"type": kind}
     if kind in {"state", "numeric_state", "zone"}:
         entity_id = definition.get("entity_id")
+        if isinstance(entity_id, list) and len(entity_id) == 1:
+            entity_id = entity_id[0]
         if not isinstance(entity_id, str) or "." not in entity_id:
             return None
         result["entity_id"] = entity_id
@@ -180,6 +187,7 @@ def normalize_native_trigger_context(
     hass: HomeAssistant,
     run_variables: dict[str, Any],
     index: int,
+    definition: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the bounded trigger snapshot used by lifecycle/history/templates."""
     raw_trigger = run_variables.get("trigger", {})
@@ -189,8 +197,24 @@ def normalize_native_trigger_context(
 
     platform = trigger.get("platform") or trigger.get("trigger") or "home_assistant"
     trigger["type"] = str(platform)
+    trigger.setdefault("id", str(index))
     trigger["trigger_index"] = index
     trigger["timestamp"] = dt_util.now().isoformat()
+    definition = definition or {}
+    if platform in ("state", "numeric_state"):
+        attribute = trigger.setdefault("attribute", definition.get("attribute"))
+        if platform == "numeric_state":
+            for key in ("above", "below"):
+                trigger.setdefault(key, definition.get(key))
+            for key, source in (("value", "to_state"), ("previous_value", "from_state")):
+                state = raw_trigger.get(source)
+                trigger[key] = numeric_value(state, attribute) if hasattr(state, "state") else None
+    elif platform == "event" and isinstance(event := trigger.get("event"), dict):
+        trigger["event_type"] = event.get("event_type")
+        trigger["event_data"] = event.get("data", {})
+        trigger["friendly_name"] = event.get("event_type") or "Event"
+    elif platform == "zone" and isinstance(zone := trigger.get("zone"), dict):
+        trigger["zone_entity_id"] = zone.get("entity_id")
 
     if "friendly_name" not in trigger:
         entity_id = trigger.get("entity_id")
@@ -210,7 +234,7 @@ def normalize_native_trigger_context(
 
 async def _async_initialize_native(
     runtime: Any, validated: list[dict[str, Any]], action: Any, name: str, path: str
-) -> None:
+) -> bool:
     """Finish an attachment batch safely even if its caller is cancelled."""
     failed = False
 
@@ -250,6 +274,14 @@ async def _async_initialize_native(
     if failed:
         raise DefinitionError(path, "Home Assistant did not attach the trigger")
     # None without errors means all fragments were intentionally disabled.
+    return remove is not None
+
+
+def _unavailable_attribute(variables: dict[str, Any], definition: dict[str, Any]) -> bool:
+    raw = variables.get("trigger", {})
+    return bool(raw.get("attribute") or definition.get("attribute")) and is_unknown_state(
+        getattr(raw.get("to_state"), "state", None)
+    )
 
 
 async def async_attach_native_trigger(
@@ -264,10 +296,21 @@ async def async_attach_native_trigger(
         return
     hass: HomeAssistant = runtime.hass
     validated = await async_prepare_native_trigger(hass, definition, f"triggers.{index}")
+    # HA initializes each slot separately, so its implicit ID would always
+    # start at zero. Branches in an OR group share the parent slot by default.
+    for branch in validated:
+        branch.setdefault("id", str(index))
+    if len(validated) == 1 and "variables" in validated[0]:
+        runtime.native_variables[index] = validated[0]["variables"]
 
     async def action(run_variables: dict[str, Any], context: Context | None = None) -> None:
         del context
-        accepted(normalize_native_trigger_context(hass, run_variables, index))
+        if _unavailable_attribute(run_variables, definition):
+            return
+        accepted(
+            normalize_native_trigger_context(hass, run_variables, index, definition),
+            native_variables=run_variables,
+        )
 
     await _async_initialize_native(runtime, validated, action, name, f"triggers.{index}")
 
@@ -278,10 +321,10 @@ async def async_attach_native_resolution_trigger(
     index: int,
     accepted: Any,
     name: str,
-) -> None:
+) -> bool:
     """Attach the single native HA trigger used for auto-resolution."""
     if definition.get("enabled") is False:
-        return
+        return False
     hass: HomeAssistant = runtime.hass
     validated = await async_prepare_native_trigger(hass, definition, "resolve_when")
     if len(validated) != 1:
@@ -289,9 +332,13 @@ async def async_attach_native_resolution_trigger(
 
     async def action(run_variables: dict[str, Any], context: Context | None = None) -> None:
         del context
-        accepted(normalize_native_trigger_context(hass, run_variables, index))
+        if not _unavailable_attribute(run_variables, definition):
+            accepted(normalize_native_trigger_context(hass, run_variables, index, definition))
 
-    await _async_initialize_native(runtime, validated, action, f"{name} resolution", "resolve_when")
+    validated[0].setdefault("id", str(index))
+    return await _async_initialize_native(
+        runtime, validated, action, f"{name} resolution", "resolve_when"
+    )
 
 
 async def async_build_native_condition_checkers(

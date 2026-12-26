@@ -814,3 +814,289 @@ async def test_cancel_before_dispatch_restores_previous_slot(manager, monkeypatc
     assert record.enabled and record.notification_count == 1
     assert on_disk(manager)[0]["notification_count"] == 1
     core.async_deliver.assert_awaited_once()
+
+
+async def test_named_trigger_with_panel_defaults(manager):
+    ordinary_user(manager)
+    record = await create(
+        manager,
+        "owner",
+        title="{{ trigger.friendly_name }}",
+        message="{{ trigger.friendly_name }} matched at {{ trigger.timestamp.strftime('%H:%M') }}.",
+    )
+    assert (await manager.async_test(record))["delivery"][0]["success"]
+    await manager.hass.services.async_call(
+        DOMAIN, "fire_named_trigger", {"trigger_id": "review"}, blocking=True
+    )
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1, record.last_delivery
+
+
+async def test_resolution_respects_native_transformation(manager, monkeypatch):
+    clear = Mock()
+    monkeypatch.setattr(core, "async_clear", clear)
+    manager.hass.states.async_set("sensor.temperature", "1")
+    record = await create(
+        manager,
+        resolve_when={
+            "trigger": "numeric_state",
+            "entity_id": "sensor.temperature",
+            "below": 5,
+            "value_template": "{{ state.state | float * 10 }}",
+        },
+    )
+    await manager.async_trigger_now(record)
+    assert record.active_occurrence
+    clear.assert_not_called()
+    manager.hass.states.async_set("sensor.temperature", "0.1")
+    await manager.hass.async_block_till_done()
+    assert not record.active_occurrence
+    clear.assert_called_once_with(manager.hass, record.id)
+
+
+@pytest.mark.parametrize("enabled", [False, "{{ false }}"])
+async def test_disabled_resolution_cannot_block_repeats(manager, enabled):
+    record = await create(
+        manager,
+        resolve_when={
+            "trigger": "state",
+            "enabled": enabled,
+            "entity_id": "binary_sensor.door",
+            "to": "off",
+        },
+    )
+    await manager.async_trigger_now(record)
+    await manager.async_trigger_now(record)
+    assert record.notification_count == 2
+
+
+async def test_current_match_preserves_explicit_id(manager):
+    manager.hass.states.async_set("binary_sensor.door", "on")
+    record = await create(
+        manager,
+        triggers=[
+            {"trigger": "state", "entity_id": "binary_sensor.door", "to": "on", "id": "arrived"}
+        ],
+        match_current_state=True,
+        conditions=[{"condition": "trigger", "id": ["arrived"]}],
+    )
+    assert record.notification_count == 1, record.last_trigger
+
+
+async def test_native_variables_reach_conditions(manager):
+    record = await create(
+        manager,
+        triggers=[
+            {"trigger": "event", "event_type": "local_signal", "variables": {"is_ready": True}}
+        ],
+        conditions=[{"condition": "template", "value_template": "{{ is_ready }}"}],
+    )
+    manager.hass.bus.async_fire("local_signal")
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1, record.last_trigger
+
+
+async def test_readme_freezer_message_on_native_trigger(manager):
+    ordinary_user(manager)
+    manager.hass.states.async_set("sensor.temperature", "-11")
+    record = await create(
+        manager,
+        "owner",
+        triggers=[{"trigger": "numeric_state", "entity_id": "sensor.temperature", "above": -10}],
+        message="The freezer is {{ trigger.value }} degrees",
+    )
+    sample = await manager.async_test(record)
+    assert sample["sample"] and sample["message"] == "The freezer is -11.0 degrees"
+    manager.hass.states.async_set("sensor.temperature", "-5")
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1, record.last_delivery
+    assert record.last_trigger["value"] == -5
+    assert record.last_trigger["previous_value"] == -11
+    assert record.last_trigger["above"] == -10
+    assert core.async_deliver.call_args.args[3] == "The freezer is -5.0 degrees"
+    assert not (await manager.async_test(record))["sample"]
+
+
+@pytest.mark.parametrize("duration", [False, True])
+async def test_native_current_match_with_singleton_entity_live_variables_and_id(
+    manager, monkeypatch, duration
+):
+    hass = manager.hass
+    hass.states.async_set("binary_sensor.door", "on", {"friendly_name": "Door"})
+    timers = []
+
+    def schedule(_hass, seconds, callback):
+        timers.append((seconds, callback))
+        return lambda: None
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", schedule
+    )
+    source = {
+        "trigger": "state",
+        "entity_id": ["binary_sensor.door"],
+        "id": "opened",
+        "to": "on",
+        "variables": {"ready": "{{ trigger.to_state.state == 'on' }}"},
+    }
+    if duration:
+        source["for"] = {"seconds": 2}
+    record = await create(
+        manager,
+        triggers=[source],
+        match_current_state=True,
+        conditions=[
+            {"condition": "trigger", "id": "opened"},
+            {
+                "condition": "template",
+                "value_template": "{{ ready and trigger.to_state.last_changed.isoformat() is string }}",
+            },
+        ],
+    )
+    if duration:
+        assert len(timers) == 1 and record.notification_count == 0
+        assert timers[0][0] == 2
+        timers[0][1](dt_util.now())
+        await hass.async_block_till_done()
+    assert record.notification_count == 1
+    assert record.last_trigger["matched_current_state"] is True
+    assert record.last_trigger["id"] == "opened"
+    assert record.last_trigger["variables"]["ready"] is True
+    assert on_disk(manager)[0]["last_trigger"]["to_state"]["state"] == "on"
+
+
+async def test_native_default_id_is_the_notification_slot(manager):
+    record = await create(
+        manager,
+        triggers=[SIGNAL, {"trigger": "event", "event_type": "local_signal"}],
+        conditions=[{"condition": "trigger", "id": ["1"]}],
+        message="{{ trigger.event_type }} {{ trigger.event_data.level }}",
+    )
+    manager.hass.bus.async_fire("local_signal", {"level": 12})
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1
+    assert record.last_trigger["id"] == "1"
+    assert record.last_trigger["trigger_index"] == 1
+    assert core.async_deliver.call_args.args[3] == "local_signal 12"
+
+
+@pytest.mark.parametrize("key", ["type", "trigger"])
+async def test_first_test_uses_event_fields_without_changing_progress(manager, key):
+    record = await create(
+        manager,
+        triggers=[{key: "event", "event_type": "local_signal", "event_data": {"mode": "busy"}}],
+        title="{{ trigger.friendly_name }}",
+        message="{{ trigger.event_type }} {{ trigger.event_data.mode }}",
+    )
+    before = record.as_dict()
+    preview = await manager.async_test(record)
+    assert preview["title"] == "local_signal"
+    assert preview["message"] == "local_signal busy"
+    assert record.as_dict() == before
+    manager.hass.bus.async_fire("local_signal", {"mode": "busy"})
+    await manager.hass.async_block_till_done()
+    assert core.async_deliver.call_args.args[2:4] == (preview["title"], preview["message"])
+
+
+@pytest.mark.parametrize("key", ["type", "trigger"])
+async def test_unavailable_state_cannot_match_stale_attribute(manager, key):
+    hass = manager.hass
+    hass.states.async_set("sensor.power", "unavailable", {"mode": "active"})
+    record = await create(
+        manager,
+        match_current_state=True,
+        triggers=[{key: "state", "entity_id": "sensor.power", "attribute": "mode", "to": "active"}],
+    )
+    assert record.notification_count == 0
+    hass.states.async_set("sensor.power", "ok", {"mode": "idle"})
+    hass.states.async_set("sensor.power", "unavailable", {"mode": "active"})
+    await hass.async_block_till_done()
+    assert record.notification_count == 0
+    hass.states.async_set("sensor.power", "ok", {"mode": "idle"})
+    hass.states.async_set("sensor.power", "ok", {"mode": "active"})
+    await hass.async_block_till_done()
+    assert record.notification_count == 1
+
+
+async def test_numeric_attribute_aliases_and_live_state_survive_transition(manager):
+    manager.hass.states.async_set("sensor.unit", "ok", {"power": "0"})
+    record = await create(
+        manager,
+        triggers=[
+            {
+                "trigger": "numeric_state",
+                "entity_id": "sensor.unit",
+                "attribute": "power",
+                "above": 5,
+            }
+        ],
+        conditions=[
+            {
+                "condition": "template",
+                "value_template": "{{ trigger.to_state.state == 'ok' and trigger.to_state.last_updated.isoformat() is string }}",
+            }
+        ],
+    )
+    manager.hass.states.async_set("sensor.unit", "ok", {"power": "12.5"})
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1
+    assert record.last_trigger["value"] == 12.5
+    assert record.last_trigger["previous_value"] == 0
+
+
+async def test_transformed_duration_is_not_proven_from_raw_state_on_restart(manager):
+    manager.hass.states.async_set("sensor.temperature", "1")
+    record = await create(
+        manager,
+        triggers=[
+            {
+                "trigger": "numeric_state",
+                "entity_id": "sensor.temperature",
+                "below": 5,
+                "value_template": "{{ state.state | float * 10 }}",
+                "for": 30,
+            }
+        ],
+    )
+    await manager.async_rebuild(record, prove_current_durations=True)
+    assert not manager._runtimes[record.id]._duration
+
+
+async def test_preexisting_disabled_resolution_is_released_on_restart(manager):
+    record = await create(
+        manager,
+        resolve_when={
+            "trigger": "state",
+            "entity_id": "binary_sensor.door",
+            "to": "off",
+            "enabled": False,
+        },
+    )
+    # Prior versions could persist a wait with no resolution listener.
+    record.notification_count = 1
+    record.active_occurrence = True
+    record.status = "active"
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    restored = manager.store.records[record.id]
+    assert restored.status == "watching" and not restored.active_occurrence
+    assert not on_disk(manager)[0]["active_occurrence"]
+    await manager.async_trigger_now(restored)
+    assert restored.notification_count == 2
+
+
+async def test_live_native_variables_do_not_leak_into_another_slot(manager):
+    record = await create(
+        manager,
+        triggers=[
+            {"trigger": "event", "event_type": "local_a", "variables": {"is_ready": True}},
+            {"trigger": "event", "event_type": "local_b"},
+        ],
+        conditions=[{"condition": "template", "value_template": "{{ is_ready | default(false) }}"}],
+    )
+    manager.hass.bus.async_fire("local_a")
+    manager.hass.bus.async_fire("local_b")
+    await manager.hass.async_block_till_done()
+    assert record.notification_count == 1
+    assert core.async_deliver.await_count == 1
+    assert "variables" not in on_disk(manager)[0]["last_trigger"]

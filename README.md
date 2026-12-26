@@ -232,6 +232,10 @@ A “no event” notification is sent only if no qualifying occurrence was accep
 
 The panel embeds Home Assistant's trigger and condition editors. Existing `type:` definitions continue to work; editing a legacy fragment through the native editor converts only that fragment. Native definitions use `trigger:` and `condition:`. Native trigger groups count as one correlation slot and use OR semantics within that slot.
 
+Native conditions receive Home Assistant's live trigger objects and rendered trigger variables. An explicit trigger ID is preserved. Without one, the ID is the zero-based slot number as a string, including any external trigger slots. Branches in one group share that default ID.
+
+Current-state matching supports one entity, including a one-item entity list. Transformed numeric values, dynamic durations and other rules that cannot be checked faithfully wait for Home Assistant's own trigger. An unavailable or unknown entity cannot qualify through a retained attribute. A disabled resolution listener leaves repeat deliveries available. Expiry ends any active occurrence.
+
 Administrators can use Home Assistant's available native trigger and condition types. Non-admin owners are limited to observers that can be checked against their entity/event read permissions. Native observer templates, including trigger variables and templated durations, require an administrator. Registry UUID references are resolved before checking permissions.
 
 See [Native automation configuration](docs/NATIVE_AUTOMATION.md) for stored shapes and the permission boundary. This remains a notification integration: it does not execute arbitrary action sequences, reminders, or deferred actions.
@@ -432,6 +436,8 @@ If a service target does not support Companion options, that channel may report 
 
 The **Test** option renders and sends the notification using the real configured delivery channels.
 
+Test uses the latest trigger when available. Before the first occurrence it uses a sample of the first configured trigger, including the configured named signal, event filters or current numeric reading when available. A sample cannot predict arbitrary event fields or execute a future trigger's variables.
+
 A test does **not**:
 
 - increase the notification count;
@@ -469,10 +475,13 @@ Common fields include:
 ### All trigger types
 
 - `type`
+- `friendly_name` (the entity name, event type, external signal name or trigger kind)
 - `trigger_index`
 - `timestamp`
 
 ### State triggers
+
+For legacy state triggers, `from_state` and `to_state` are scalar values. For native ones they are Home Assistant state snapshots. For example, use `{{ trigger.to_state.state }}` when a new state exists. Check for a missing previous state on initial matches.
 
 - `entity_id`
 - `friendly_name`
@@ -481,6 +490,8 @@ Common fields include:
 - `attribute`
 
 ### Numeric-state triggers
+
+The numeric aliases expose readings from the state or selected attribute, before any native `value_template` transformation.
 
 - `value`
 - `previous_value`

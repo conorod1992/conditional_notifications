@@ -12,6 +12,7 @@ globalThis.customElements = {
 const {
   constrainNativeAutomationTree,
   ensureNativeAutomationTranslations,
+  mergeNativeConditions,
   mergeNativeTriggers,
   simpleCurrentStateCandidate,
   syncNativeAutomationSelectorValue,
@@ -255,4 +256,40 @@ test("structural condition changes rerender when HA shares the selector array", 
   assert.deepEqual(selector.value, emitted);
   assert.deepEqual(renderedValue, emitted);
   assert.notEqual(renderedValue, selector.value);
+});
+
+
+test("reordered and repeated rows keep their original dialect one time each", () => {
+  const door = { type: "state", entity_id: "binary_sensor.door", to: "on" };
+  const freezer = { type: "numeric_state", entity_id: "sensor.cold", above: -5 };
+  const named = { type: "named", trigger_id: "external" };
+  const nativeDoor = toNativeTrigger(door);
+  const nativeFreezer = toNativeTrigger(freezer);
+  const edited = { ...nativeDoor, to: "off" };
+  const reordered = { above: -5, entity_id: "sensor.cold", trigger: "numeric_state" };
+  const result = mergeNativeTriggers(
+    [door, named, freezer, nativeDoor],
+    [reordered, edited, nativeDoor, nativeFreezer],
+  );
+  assert.deepEqual(result, [freezer, named, edited, nativeDoor, nativeFreezer]);
+  assert.equal(result[1], named);
+  assert.notEqual(result[2], edited);
+  assert.deepEqual(mergeNativeTriggers([door, named, freezer], [nativeFreezer]), [freezer, named]);
+});
+
+test("only edited condition rows adopt native syntax", () => {
+  const day = { type: "time", after: "09:00", weekdays: ["monday"] };
+  const away = { type: "state", entity_id: "person.owner", state: "home", negate: true };
+  const edited = { ...toNativeCondition(day), after: "10:00" };
+  const result = mergeNativeConditions([day, away], [toNativeCondition(away), edited]);
+  assert.deepEqual(result, [away, edited]);
+  assert.deepEqual(mergeNativeConditions(result, [edited]), [edited]);
+});
+
+test("immediate matching accepts exactly one available entity and a static positive rule", () => {
+  const trigger = { trigger: "state", entity_id: ["binary_sensor.a"], to: "on" };
+  assert.equal(simpleCurrentStateCandidate(trigger), true);
+  assert.equal(simpleCurrentStateCandidate({ ...trigger, enabled: false }), false);
+  assert.equal(simpleCurrentStateCandidate({ ...trigger, entity_id: ["binary_sensor.a", "binary_sensor.b"] }), false);
+  assert.equal(simpleCurrentStateCandidate({ ...trigger, not_from: "off" }), false);
 });
