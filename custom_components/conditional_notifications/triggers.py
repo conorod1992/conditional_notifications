@@ -101,6 +101,8 @@ class RuntimeSubscriptions:
         self.native_condition_checkers: dict[int, Any] = {}
         self._unsubscribers: list[Callable[[], None]] = []
         self._duration: dict[int, Callable[[], None]] = {}
+        self._guards: dict[int, Callable[[], None]] = {}
+        self.ready = False
         self.cancelled = False
 
     def add(self, unsubscribe: Callable[[], None]) -> None:
@@ -114,6 +116,9 @@ class RuntimeSubscriptions:
         for unsubscribe in self._duration.values():
             unsubscribe()
         self._duration.clear()
+        for unsubscribe in self._guards.values():
+            unsubscribe()
+        self._guards.clear()
         for unsubscribe in self._unsubscribers:
             unsubscribe()
         self._unsubscribers.clear()
@@ -145,7 +150,11 @@ class RuntimeSubscriptions:
             if not matches(event.data.get("new_state")):
                 self.cancel_duration(index)
 
-        self.add(async_track_state_change_event(self.hass, [entity_id], changed))
+        if self.cancelled:
+            return
+        if previous := self._guards.pop(index, None):
+            previous()
+        self._guards[index] = async_track_state_change_event(self.hass, [entity_id], changed)
 
 
 def _named_event_authorized(runtime: RuntimeSubscriptions, event: Event) -> bool:

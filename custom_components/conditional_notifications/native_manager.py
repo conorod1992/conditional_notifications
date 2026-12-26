@@ -13,10 +13,9 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from .conditions import is_unknown_state, state_value
-from .delivery import async_clear
 from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificationManager
 from .manager import NotFound, NotificationManager
-from .models import NotificationRecord, utc_iso
+from .models import NotificationRecord, parse_datetime, utc_iso
 from .native_automation import (
     async_attach_native_resolution_trigger,
     async_attach_native_trigger,
@@ -163,10 +162,13 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             record.id = record_id
             record.enabled = bool(normalized.pop("enabled", True))
             record.status = "watching" if record.enabled else "disabled"
+            runtime = await self._async_prepare_runtime(record)
+            if runtime is not None:
+                self._runtimes[record.id] = runtime
             self.store.records[record.id] = record
             try:
-                await self.async_rebuild(record)
-            except Exception:
+                await self._async_finish_change(record, runtime)
+            except BaseException:
                 self.store.records.pop(record.id, None)
                 if runtime := self._runtimes.pop(record.id, None):
                     runtime.cancel()
@@ -180,93 +182,34 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         self._broadcast("recovered", record, record.id)
         return record.public_dict(dt_util.now())
 
-    async def async_shutdown(self) -> None:
+    async def async_shutdown(self, *, save: bool = True) -> None:
         if unsubscribe := getattr(self, "_retention_unsubscribe", None):
             unsubscribe()
             self._retention_unsubscribe = None
-        await super().async_shutdown()
+        await super().async_shutdown(save=save)
 
-    async def async_create(
-        self, definition: dict[str, Any], owner_id: str | None
-    ) -> dict[str, Any]:
-        """Validate native config through HA before any durable mutation."""
-        normalized = await self._async_validate_definition_for_owner(definition, owner_id)
-        record = NotificationRecord.create(normalized, owner_id)
-        record.enabled = bool(normalized.pop("enabled", True))
-        if not record.enabled:
-            record.status = "disabled"
-        self.store.records[record.id] = record
-        self._add_history(record, "created", "Conditional notification created")
-        await self.store.async_save()
+    async def _async_prepare_runtime(
+        self, candidate: NotificationRecord, *, allow_current: bool = False
+    ) -> RuntimeSubscriptions | None:
+        """Attach against a detached runtime. Callbacks ignore it until publication."""
+        if not candidate.enabled or candidate.paused:
+            return None
+        await self._async_check_observation_access(candidate)
+        now = dt_util.now()
+        expires = parse_datetime(candidate.definition.get("expires_at"))
+        available = parse_datetime(candidate.definition.get("available_from"))
+        if (expires and expires <= now) or (available and available > now):
+            return None
+
+        runtime = RuntimeSubscriptions(self.hass, candidate.id, candidate.revision)
         try:
-            await self.async_rebuild(record, allow_current=True)
-        except Exception:
-            if runtime := self._runtimes.pop(record.id, None):
-                runtime.cancel()
-            self.store.records.pop(record.id, None)
-            self.store.history = [
-                item
-                for item in self.store.history
-                if not (item.notification_id == record.id and item.event == "created")
-            ]
-            await self.store.async_save()
+            await self._async_attach_observers(candidate, runtime, allow_current, False)
+            if self._is_shutting_down():
+                raise HomeAssistantError("Conditional Notifications is unloading")
+        except BaseException:
+            runtime.cancel()
             raise
-        self._event("created", record)
-        return record.public_dict(dt_util.now())
-
-    async def async_update(
-        self,
-        record: NotificationRecord,
-        changes: dict[str, Any],
-        *,
-        expected_revision: int | None = None,
-    ) -> dict[str, Any]:
-        """Validate and atomically replace mixed legacy/native definitions."""
-        async with self._lock(record.id):
-            self._require_current_record(record)
-            self._require_expected_revision(record, expected_revision)
-            self._ensure_not_delivering(record.id)
-            merged = deepcopy(record.definition)
-            merged.update(changes)
-            merged["name"] = changes.get("name", record.name)
-            normalized = await self._async_validate_definition_for_owner(merged, record.owner_id)
-            requested_enabled = bool(normalized.pop("enabled", record.enabled))
-            semantic_change = self._definition_is_semantic_change(record.definition, normalized)
-            naturally_completed = self._completed_naturally(record)
-            previous_status = record.status
-            abandoned_active_occurrence = semantic_change and record.active_occurrence
-            record.revision += 1
-            record.definition = normalized
-            record.name = normalized["name"]
-            record.semantic_key = normalized.get("semantic_key")
-            record.description = normalized.get("description")
-            if "enabled" in changes:
-                record.enabled = requested_enabled
-            elif semantic_change and (
-                naturally_completed or previous_status in {"expired", "error"}
-            ):
-                record.enabled = True
-            if semantic_change:
-                self._reset_runtime_state(record)
-            record.updated_at = utc_iso()
-            if semantic_change or "enabled" in changes:
-                record.status = (
-                    "paused" if record.paused else ("watching" if record.enabled else "disabled")
-                )
-            self._add_history(
-                record,
-                "updated",
-                "Definition updated; runtime progress reset"
-                if semantic_change
-                else "Definition updated",
-                {"runtime_reset": semantic_change},
-            )
-            await self.store.async_save()
-        if abandoned_active_occurrence:
-            async_clear(self.hass, record.id)
-        await self.async_rebuild(record)
-        self._event("updated", record)
-        return record.public_dict(dt_util.now())
+        return runtime
 
     def _seed_current_duration(
         self,
@@ -292,7 +235,8 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         """Attach legacy and HA-native subscriptions into one revision-owned runtime."""
         revision = record.revision
         try:
-            await self._async_check_observation_access(record)
+            if record.enabled and not record.paused:
+                await self._async_check_observation_access(record)
         except DefinitionError:
             if (
                 self.store.records.get(record.id) is record
@@ -316,70 +260,12 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if not await self._async_setup_window(record, runtime):
                 return
 
-            runtime.native_condition_checkers = await async_build_native_condition_checkers(
-                self.hass,
-                runtime,
-                record.definition.get("conditions", []),
+            await self._async_attach_observers(
+                record, runtime, allow_current, prove_current_durations
             )
             if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
-                runtime.cancel()
                 return
-
-            for index, definition in enumerate(record.definition["triggers"]):
-
-                def accepted(
-                    context: dict[str, Any],
-                    record_id: str = record.id,
-                    revision: int = record.revision,
-                ) -> None:
-                    if not runtime.cancelled and self._runtimes.get(record_id) is runtime:
-                        self._schedule_task(self._async_trigger(record_id, revision, context))
-
-                if is_native_trigger(definition):
-                    await async_attach_native_trigger(
-                        runtime, definition, index, accepted, record.name
-                    )
-                    if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
-                        runtime.cancel()
-                        return
-                else:
-                    attach_trigger(runtime, definition, index, accepted)
-
-                projected = legacy_trigger_view(definition)
-                if projected is not None and (
-                    prove_current_durations
-                    or (
-                        allow_current
-                        and record.definition.get("match_current_state")
-                        and projected.get("type") == "state"
-                    )
-                ):
-                    self._seed_current_duration(runtime, definition, index, accepted)
-
-            if resolve_definition := record.definition.get("resolve_when"):
-
-                def resolved(
-                    context: dict[str, Any],
-                    record_id: str = record.id,
-                    revision: int = record.revision,
-                ) -> None:
-                    if not runtime.cancelled and self._runtimes.get(record_id) is runtime:
-                        self._schedule_task(self._async_resolve(record_id, revision, context))
-
-                resolution_index = len(record.definition["triggers"])
-                if is_native_trigger(resolve_definition):
-                    await async_attach_native_resolution_trigger(
-                        runtime,
-                        resolve_definition,
-                        resolution_index,
-                        resolved,
-                        record.name,
-                    )
-                    if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
-                        runtime.cancel()
-                        return
-                else:
-                    attach_trigger(runtime, resolve_definition, resolution_index, resolved)
+            if record.definition.get("resolve_when"):
                 await self._async_resolve_if_current(record)
                 if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
                     runtime.cancel()
@@ -393,6 +279,83 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 self._runtimes.pop(record.id, None)
             runtime.cancel()
             raise
+
+    async def _async_attach_observers(
+        self,
+        record: NotificationRecord,
+        runtime: RuntimeSubscriptions,
+        allow_current: bool,
+        prove_current_durations: bool,
+    ) -> None:
+        """Own every attachment, and ignore events until the whole set is ready."""
+        runtime.native_condition_checkers = await async_build_native_condition_checkers(
+            self.hass,
+            runtime,
+            record.definition.get("conditions", []),
+        )
+        if runtime.cancelled:
+            return
+
+        for index, definition in enumerate(record.definition["triggers"]):
+
+            def accepted(
+                context: dict[str, Any],
+                record_id: str = record.id,
+                revision: int = record.revision,
+            ) -> None:
+                if (
+                    runtime.ready
+                    and not runtime.cancelled
+                    and self._runtimes.get(record_id) is runtime
+                ):
+                    self._schedule_task(self._async_trigger(record_id, revision, context))
+
+            if is_native_trigger(definition):
+                await async_attach_native_trigger(runtime, definition, index, accepted, record.name)
+                if runtime.cancelled:
+                    return
+            else:
+                attach_trigger(runtime, definition, index, accepted)
+
+            projected = legacy_trigger_view(definition)
+            if projected is not None and (
+                prove_current_durations
+                or (
+                    allow_current
+                    and record.definition.get("match_current_state")
+                    and projected.get("type") == "state"
+                )
+            ):
+                self._seed_current_duration(runtime, definition, index, accepted)
+
+        if resolve_definition := record.definition.get("resolve_when"):
+
+            def resolved(
+                context: dict[str, Any],
+                record_id: str = record.id,
+                revision: int = record.revision,
+            ) -> None:
+                if (
+                    runtime.ready
+                    and not runtime.cancelled
+                    and self._runtimes.get(record_id) is runtime
+                ):
+                    self._schedule_task(self._async_resolve(record_id, revision, context))
+
+            resolution_index = len(record.definition["triggers"])
+            if is_native_trigger(resolve_definition):
+                await async_attach_native_resolution_trigger(
+                    runtime,
+                    resolve_definition,
+                    resolution_index,
+                    resolved,
+                    record.name,
+                )
+                if runtime.cancelled:
+                    return
+            else:
+                attach_trigger(runtime, resolve_definition, resolution_index, resolved)
+        runtime.ready = True
 
     async def _async_trigger(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
         """Apply correlation, then expose the final trigger to native conditions."""

@@ -243,12 +243,13 @@ async def _async_initialize_native(
 
         task.add_done_callback(dispose_late_result)
         raise
-    if remove is None:
-        # HA deliberately returns None when every validated fragment is disabled.
-        if failed:
-            raise DefinitionError(path, "Home Assistant did not attach the trigger")
-        return
-    runtime.add(remove)
+    if remove is not None:
+        runtime.add(remove)
+    # A group can return a remover for *some* branches and log errors for
+    # others. The owning runtime will unwind all successful attachments.
+    if failed:
+        raise DefinitionError(path, "Home Assistant did not attach the trigger")
+    # None without errors means all fragments were intentionally disabled.
 
 
 async def async_attach_native_trigger(
@@ -300,18 +301,11 @@ async def async_build_native_condition_checkers(
 ) -> dict[int, ConditionChecker]:
     """Build and lifecycle-own native condition checkers by object identity."""
     checkers: dict[int, ConditionChecker] = {}
-    try:
-        for index, definition in enumerate(conditions):
-            if not is_native_condition(definition):
-                continue
-            validated = await async_prepare_native_condition(
-                hass, definition, f"conditions.{index}"
-            )
-            checker = await condition_helper.async_from_config(hass, validated)
-            checkers[id(definition)] = checker
-            runtime.add(checker.async_unload)
-    except Exception:
-        for checker in checkers.values():
-            checker.async_unload()
-        raise
+    for index, definition in enumerate(conditions):
+        if not is_native_condition(definition):
+            continue
+        validated = await async_prepare_native_condition(hass, definition, f"conditions.{index}")
+        checker = await condition_helper.async_from_config(hass, validated)
+        checkers[id(definition)] = checker
+        runtime.add(checker.async_unload)
     return checkers

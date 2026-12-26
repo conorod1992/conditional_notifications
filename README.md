@@ -576,6 +576,8 @@ For minimum-duration checks, the integration takes a conservative approach after
 
 Partial `all_within` correlations are also deliberately cleared on restart or listener rebuild. A complete fresh set of matching triggers must occur after listeners are active again, so events on opposite sides of downtime are never joined together.
 
+An ordinary repeat delivery keeps the same listeners. Other pending durations and the next partial `all_within` match continue across that delivery. An edit that needs new listeners replaces the old ones only after Home Assistant accepts the whole set. If attachment fails at a scheduled start, the watch is disabled and History records the error.
+
 ## Status and history
 
 The detail view can show information such as:

@@ -37,10 +37,29 @@ async def async_setup_entry(
     domain_data.setdefault("subscribers", set())
 
     manager = LifecycleNotificationManager(hass, dict(entry.options))
-    await manager.async_initialize()
-    entry.runtime_data = manager
-    domain_data["manager"] = manager
+    initialized = False
+    try:
+        await manager.async_initialize()
+        initialized = True
+        entry.runtime_data = manager
+        domain_data["manager"] = manager
+        await _async_register_entry(hass, entry)
+    except BaseException:
+        # HA runs the entry's on_unload callbacks on setup failure. The manager
+        # and services must also be retired before HA can retry this entry.
+        if domain_data.get("manager") is manager:
+            domain_data.pop("manager")
+            async_unregister_services(hass)
+        await manager.async_shutdown(save=initialized)
+        raise
+    return True
 
+
+async def _async_register_entry(
+    hass: HomeAssistant, entry: ConditionalNotificationsConfigEntry
+) -> None:
+    manager = entry.runtime_data
+    domain_data = hass.data[DOMAIN]
     async_register_services(hass, manager)
     if not domain_data.get("websocket_registered"):
         async_register_websocket(hass)
@@ -86,7 +105,6 @@ async def async_setup_entry(
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     manager.broadcast_reload()
-    return True
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -101,8 +119,8 @@ async def async_unload_entry(
     if not unloaded:
         return False
     await entry.runtime_data.async_shutdown()
-    async_unregister_services(hass)
     domain_data = hass.data.get(DOMAIN)
     if domain_data is not None and domain_data.get("manager") is entry.runtime_data:
+        async_unregister_services(hass)
         domain_data.pop("manager", None)
     return True

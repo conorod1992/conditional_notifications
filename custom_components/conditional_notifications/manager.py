@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 from copy import deepcopy
+from dataclasses import fields, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -178,7 +179,7 @@ class NotificationManager:
         if needs_save:
             await self.store.async_save()
 
-    async def async_shutdown(self) -> None:
+    async def async_shutdown(self, *, save: bool = True) -> None:
         self._shutting_down = True
         for runtime in self._runtimes.values():
             runtime.cancel()
@@ -194,7 +195,8 @@ class NotificationManager:
         self._delivery_task_store().clear()
         self._pending_resolution_store().clear()
         self._subscribers.clear()
-        await self.store.async_save()
+        if save:
+            await self.store.async_save()
 
     @callback
     def subscribe(self, listener: Any) -> Any:
@@ -399,20 +401,79 @@ class NotificationManager:
             )
         return exact[0]
 
-    async def async_create(
+    async def _async_validate_definition_for_owner(
         self, definition: dict[str, Any], owner_id: str | None
     ) -> dict[str, Any]:
         normalized = validate_definition(definition)
         self._validate_templates(normalized)
+        return normalized
+
+    async def _async_prepare_runtime(
+        self, candidate: NotificationRecord, *, allow_current: bool = False
+    ) -> RuntimeSubscriptions | None:
+        """Optionally build observers without exposing an uncommitted revision."""
+        return None
+
+    async def _async_replace_record(
+        self, record: NotificationRecord, candidate: NotificationRecord
+    ) -> RuntimeSubscriptions | None:
+        """Publish the new revision only after all fallible attachments succeed."""
+        candidate.updated_at = utc_iso()
+        candidate.revision = record.revision + 1
+        runtime = await self._async_prepare_runtime(candidate)
+        # Keep the live object's identity, and the candidate definitions used as
+        # keys by native condition checkers. No suspension during the handover.
+        for field in fields(record):
+            setattr(record, field.name, getattr(candidate, field.name))
+        if old := self._runtimes.pop(record.id, None):
+            old.cancel()
+        if runtime is not None:
+            self._runtimes[record.id] = runtime
+        return runtime
+
+    async def _async_finish_change(
+        self,
+        record: NotificationRecord,
+        runtime: RuntimeSubscriptions | None,
+        *,
+        allow_current: bool = False,
+    ) -> None:
+        """Evaluate windows and current states outside the record's mutation lock."""
+        if runtime is None:
+            if allow_current:
+                await self.async_rebuild(record, allow_current=True)
+            else:
+                await self.async_rebuild(record)
+            return
+        if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
+            return
+        if not await self._async_setup_window(record, runtime):
+            return
+        if record.definition.get("resolve_when"):
+            await self._async_resolve_if_current(record)
+        if (
+            allow_current
+            and self._runtimes.get(record.id) is runtime
+            and record.definition.get("match_current_state")
+        ):
+            await self._async_match_current(record)
+
+    async def async_create(
+        self, definition: dict[str, Any], owner_id: str | None
+    ) -> dict[str, Any]:
+        normalized = await self._async_validate_definition_for_owner(definition, owner_id)
         record = NotificationRecord.create(normalized, owner_id)
         record.enabled = bool(normalized.pop("enabled", True))
         if not record.enabled:
             record.status = "disabled"
+        runtime = await self._async_prepare_runtime(record, allow_current=True)
+        if runtime is not None:
+            self._runtimes[record.id] = runtime
         self.store.records[record.id] = record
         self._add_history(record, "created", "Conditional notification created")
         await self.store.async_save()
         try:
-            await self.async_rebuild(record, allow_current=True)
+            await self._async_finish_change(record, runtime, allow_current=True)
         except Exception:
             if runtime := self._runtimes.pop(record.id, None):
                 runtime.cancel()
@@ -441,31 +502,34 @@ class NotificationManager:
             merged = deepcopy(record.definition)
             merged.update(changes)
             merged["name"] = changes.get("name", record.name)
-            normalized = validate_definition(merged)
-            self._validate_templates(normalized)
+            normalized = await self._async_validate_definition_for_owner(merged, record.owner_id)
             requested_enabled = bool(normalized.pop("enabled", record.enabled))
             semantic_change = self._definition_is_semantic_change(record.definition, normalized)
             naturally_completed = self._completed_naturally(record)
             previous_status = record.status
             abandoned_active_occurrence = semantic_change and record.active_occurrence
-            record.revision += 1
-            record.definition = normalized
-            record.name = normalized["name"]
-            record.semantic_key = normalized.get("semantic_key")
-            record.description = normalized.get("description")
+            candidate = replace(
+                record,
+                definition=normalized,
+                name=normalized["name"],
+                semantic_key=normalized.get("semantic_key"),
+                description=normalized.get("description"),
+            )
             if "enabled" in changes:
-                record.enabled = requested_enabled
+                candidate.enabled = requested_enabled
             elif semantic_change and (
                 naturally_completed or previous_status in {"expired", "error"}
             ):
-                record.enabled = True
+                candidate.enabled = True
             if semantic_change:
-                self._reset_runtime_state(record)
-            record.updated_at = utc_iso()
+                self._reset_runtime_state(candidate)
             if semantic_change or "enabled" in changes:
-                record.status = (
-                    "paused" if record.paused else ("watching" if record.enabled else "disabled")
+                candidate.status = (
+                    "paused"
+                    if candidate.paused
+                    else ("watching" if candidate.enabled else "disabled")
                 )
+            runtime = await self._async_replace_record(record, candidate)
             self._add_history(
                 record,
                 "updated",
@@ -477,7 +541,7 @@ class NotificationManager:
             await self.store.async_save()
         if abandoned_active_occurrence:
             async_clear(self.hass, record.id)
-        await self.async_rebuild(record)
+        await self._async_finish_change(record, runtime)
         self._event("updated", record)
         return record.public_dict(dt_util.now())
 
@@ -514,14 +578,15 @@ class NotificationManager:
         async with self._lock(record.id):
             self._require_current_record(record)
             self._ensure_not_delivering(record.id)
-            record.paused = paused
-            record.status = "paused" if paused else ("watching" if record.enabled else "disabled")
-            record.updated_at = utc_iso()
-            record.revision += 1
+            candidate = replace(record, paused=paused)
+            candidate.status = (
+                "paused" if paused else ("watching" if candidate.enabled else "disabled")
+            )
+            runtime = await self._async_replace_record(record, candidate)
             event = "paused" if paused else "resumed"
             self._add_history(record, event, f"Conditional notification {event}")
             await self.store.async_save()
-        await self.async_rebuild(record)
+        await self._async_finish_change(record, runtime)
         self._event(event, record)
         return record.public_dict(dt_util.now())
 
@@ -529,13 +594,14 @@ class NotificationManager:
         async with self._lock(record.id):
             self._require_current_record(record)
             self._ensure_not_delivering(record.id)
-            record.enabled = enabled
-            record.status = "paused" if record.paused else ("watching" if enabled else "disabled")
-            record.updated_at = utc_iso()
-            record.revision += 1
+            candidate = replace(record, enabled=enabled)
+            candidate.status = (
+                "paused" if candidate.paused else ("watching" if enabled else "disabled")
+            )
+            runtime = await self._async_replace_record(record, candidate)
             self._add_history(record, "updated", "Enabled" if enabled else "Disabled")
             await self.store.async_save()
-        await self.async_rebuild(record)
+        await self._async_finish_change(record, runtime)
         self._event("updated", record)
         return record.public_dict(dt_util.now())
 
@@ -666,13 +732,42 @@ class NotificationManager:
             @callback
             def start_watching(_: datetime) -> None:
                 if is_current():
-                    self._schedule_task(self.async_rebuild(record))
+                    self._schedule_task(self._async_start_watching(record, runtime))
 
             runtime.add(
                 async_call_later(self.hass, (available - now).total_seconds(), start_watching)
             )
             return False
         return True
+
+    async def _async_start_watching(
+        self, record: NotificationRecord, runtime: RuntimeSubscriptions
+    ) -> None:
+        """A scheduled start has no caller to report an attachment error to."""
+        if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
+            return
+        try:
+            await self.async_rebuild(record)
+        except Exception:
+            _LOGGER.exception("Cannot start scheduled notification %s", record.id)
+            async with self._lock(record.id):
+                if (
+                    self._is_shutting_down()
+                    or self.store.records.get(record.id) is not record
+                    or record.revision != runtime.revision
+                ):
+                    return
+                if failed := self._runtimes.pop(record.id, None):
+                    failed.cancel()
+                record.enabled = False
+                record.status = "error"
+                record.updated_at = utc_iso()
+                record.last_ignored_reason = (
+                    "Scheduled start failed. Check the triggers and owner permissions."
+                )
+                self._add_history(record, "error", record.last_ignored_reason)
+                await self.store.async_save()
+            self._broadcast("error", record, record.id)
 
     async def async_rebuild(
         self,
@@ -1012,7 +1107,14 @@ class NotificationManager:
                     await self._async_resolve_if_current(current)
             if self._is_shutting_down():
                 return
-            await self.async_rebuild(current)
+            # Rebuilding an unchanged watch would cancel independent duration
+            # timers and partial matches already collected for the next cycle.
+            if (
+                not current.enabled
+                and current.revision == revision
+                and not current.active_occurrence
+            ):
+                await self.async_rebuild(current)
             latest = self.store.records.get(record_id)
             if latest is current and latest.revision == revision:
                 self._event("triggered", latest)
@@ -1105,7 +1207,8 @@ class NotificationManager:
         current = self.store.records.get(record_id)
         if not current or current.revision != revision:
             return
-        await self.async_rebuild(current)
+        if not current.enabled:
+            await self.async_rebuild(current)
         latest = self.store.records.get(record_id)
         if latest is current and latest.revision == revision:
             self._event("resolved", latest)
