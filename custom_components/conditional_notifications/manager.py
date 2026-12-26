@@ -534,7 +534,10 @@ class NotificationManager:
     def _change_result(
         self, event: str, record: NotificationRecord, cancelled: asyncio.CancelledError | None
     ) -> dict[str, Any]:
-        self._event(event, record)
+        # Window setup can await a provider outside the mutation lock. A
+        # concurrent deletion must remain the last event for that watch.
+        if self.store.records.get(record.id) is record:
+            self._event(event, record)
         if cancelled is not None:
             raise cancelled
         return record.public_dict(dt_util.now())
@@ -1595,9 +1598,11 @@ class NotificationManager:
         else:
             self.store.history.clear()
         removed = before - len(self.store.history)
-        await self.store.async_save()
+        cancelled = await self._async_save_published()
         if clear_snapshots:
             self.broadcast_reload()
         elif removed:
             self._broadcast("history_cleared", None, "")
+        if cancelled is not None:
+            raise cancelled
         return {"removed": removed}

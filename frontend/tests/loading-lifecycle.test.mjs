@@ -557,3 +557,43 @@ test("synchronous disconnects during metadata and save stay retryable", async ()
   assert.deepEqual(context.preferences, { loaded: true });
   assert.equal(context.editor, null);
 });
+
+test("returning to History retries a failed update and retains the loaded rows", async () => {
+  const calls = [];
+  const context = contextWith({
+    history: [{ id: "original" }],
+    historyLoaded: true,
+    hass: {
+      connection: connection(),
+      callWS: async (request) => {
+        calls.push(request);
+        if (calls.length === 1) throw new Error("offline");
+        return { items: [{ id: "latest" }], total: 2 };
+      },
+    },
+  });
+  await context.ensureHistoryLoaded(true);
+  assert.match(context.historyLoadError, /offline/);
+  assert.deepEqual(context.history, [{ id: "original" }]);
+  await context.ensureHistoryLoaded();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].since, "original");
+  assert.deepEqual(context.history, [{ id: "latest" }, { id: "original" }]);
+  assert.equal(context.historyLoadError, "");
+});
+
+test("reopening a watch removed while away avoids a stale history request", async () => {
+  const requests = [];
+  const context = contextWith({
+    detailId: "gone",
+    hass: {
+      connection: connection(),
+      callWS: async (request) => {
+        requests.push(request.type);
+        return [];
+      },
+    },
+  });
+  await context.load();
+  assert.deepEqual(requests, ["conditional_notifications/list"]);
+});
