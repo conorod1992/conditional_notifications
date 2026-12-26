@@ -146,6 +146,12 @@ class NotificationManager:
             and record.revision == revision
         )
 
+    @staticmethod
+    def _deadline_reached(record: NotificationRecord) -> bool:
+        """A busy event loop can resume a send before its expiry callback runs."""
+        expires = parse_datetime(record.definition.get("expires_at"))
+        return record.status == "expired" or (expires is not None and dt_util.now() >= expires)
+
     async def _async_authorize_occurrence(self, record: NotificationRecord, revision: int) -> bool:
         """Check the live revision and let the owner-aware manager recheck access."""
         return self._revision_live(record, revision)
@@ -541,6 +547,12 @@ class NotificationManager:
             if self._is_shutting_down():
                 raise
             return False, err
+        finally:
+            # The accepted resolution owns this notification until the lock
+            # is released. Expiry during the write may suppress its message,
+            # but must not leave the original alert behind.
+            if resolution is not None and resolution.definition.get("clear_on_resolve", True):
+                async_clear(self.hass, resolution.id)
         if not saved and resolution is not None and resolution.definition.get("resolved_message"):
             self._add_history(
                 resolution,
@@ -1237,7 +1249,7 @@ class NotificationManager:
                 )
                 if not await self._async_authorize_occurrence(record, revision):
                     return
-                if record.status == "expired":
+                if self._deadline_reached(record):
                     return
                 # If an unexpected provider exception escapes, dispatch is uncertain.
                 interrupted = True
@@ -1248,7 +1260,7 @@ class NotificationManager:
                     message,
                     self.options["delivery"],
                     is_current=lambda: self._revision_live(record, revision)
-                    and record.status != "expired",
+                    and not self._deadline_reached(record),
                 )
                 delivered = any(r["success"] for r in results)
                 interrupted = False
@@ -1325,6 +1337,9 @@ class NotificationManager:
         """Publish the outcome before the resolution, even when both were saved together."""
         if not self._revision_live(record, revision):
             return
+        if record.status != "expired" and self._deadline_reached(record):
+            await self._async_expire(record.id, revision)
+            return
         occurrence = record.notification_count
         if event == "notification_sent" and record.status != "expired":
             self._event("triggered", record, trigger)
@@ -1392,13 +1407,17 @@ class NotificationManager:
             resolution = (
                 None if stopped else self._apply_pending_resolution(record, pending_resolution)
             )
-            await self.store.async_save()
+            _, cancelled = await self._async_save_transition(
+                resolution=record if resolution is not None else None
+            )
             if stopped:
                 self._broadcast("error", record, record.id)
-                return
-        await self._async_finish_delivery(
-            record, key[1], trigger, event, resolution, allow_delivery=False
-        )
+        if not stopped:
+            await self._async_finish_delivery(
+                record, key[1], trigger, event, resolution, allow_delivery=False
+            )
+        if cancelled is not None:
+            raise cancelled
 
     def _apply_pending_resolution(
         self, record: NotificationRecord, pending: dict[str, Any] | None
@@ -1417,7 +1436,7 @@ class NotificationManager:
 
     def _record_resolution(self, record: NotificationRecord, trigger: dict[str, Any]) -> bool:
         """Apply one accepted resolution under the watch lock."""
-        if not self._lifecycle_events.accept(record.id, trigger):
+        if self._deadline_reached(record) or not self._lifecycle_events.accept(record.id, trigger):
             return False
         record.active_occurrence = False
         policy = record.definition["repeat_policy"]
@@ -1459,7 +1478,10 @@ class NotificationManager:
             or not self._revision_live(record, revision)
         ):
             return
-        # An older transition may finish its owner lookup after a second alert.
+        # A failed attempt can release its slot while the owner lookup waits.
+        # Even the count and timestamp can be identical on the next attempt.
+        inflight = (record_id, revision)
+        reservation = self._delivery_store().get(inflight)
         occurrence = record.notification_count
         if not await self._async_authorize_occurrence(record, revision):
             return
@@ -1468,9 +1490,9 @@ class NotificationManager:
                 not self._revision_live(record, revision)
                 or not record.active_occurrence
                 or record.notification_count != occurrence
+                or (reservation is not None and reservation.rolled_back)
             ):
                 return
-            inflight = (record_id, revision)
             if inflight in self._delivery_store():
                 self._pending_resolution_store()[inflight] = deepcopy(trigger)
                 return
@@ -1489,16 +1511,18 @@ class NotificationManager:
         allow_delivery: bool,
     ) -> None:
         occurrence = record.notification_count
-        if not self._resolution_is_current(record, revision, occurrence):
-            return
         try:
-            if record.definition.get("clear_on_resolve", True):
-                async_clear(self.hass, record.id)
-            if allow_delivery and (source := record.definition.get("resolved_message")):
+            if (
+                allow_delivery
+                and (source := record.definition.get("resolved_message"))
+                and self._resolution_is_current(record, revision, occurrence)
+            ):
                 await self._async_send_resolution(record, revision, occurrence, trigger, source)
         finally:
             # Delivery may be cancelled after the resolution is already on disk.
-            if self._resolution_is_current(record, revision, occurrence) and not record.enabled:
+            if self._revision_live(record, revision) and self._deadline_reached(record):
+                await self._async_expire(record.id, revision)
+            elif self._resolution_is_current(record, revision, occurrence) and not record.enabled:
                 await self.async_rebuild(record)
             if self._resolution_is_current(record, revision, occurrence):
                 self._event(
@@ -1516,6 +1540,7 @@ class NotificationManager:
             and record.notification_count == occurrence
             and not record.active_occurrence
             and record.status in {"watching", "resolved"}
+            and not self._deadline_reached(record)
         )
 
     async def _async_send_resolution(
@@ -1560,7 +1585,7 @@ class NotificationManager:
                     await self.store.async_save()
         except (TemplateError, TypeError, ValueError) as err:
             async with self._lock(record_id):
-                if not self._revision_live(record, revision):
+                if not self._resolution_is_current(record, revision, occurrence):
                     return
                 self._add_history(
                     record,

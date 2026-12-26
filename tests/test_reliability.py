@@ -2471,3 +2471,141 @@ async def test_closed_live_subscriber_cannot_interrupt_a_transition(manager, cap
     assert record.status == on_disk(manager)[0]["status"] == "resolved"
     assert [item["event"] for item in events] == ["created", "triggered", "resolved"]
     assert "Failed to notify a Conditional Notifications subscriber" in caplog.text
+
+
+@pytest.mark.parametrize("phase", ["render", "identity", "provider"])
+@pytest.mark.parametrize("resolving", [False, True])
+async def test_deadline_wins_even_before_timer_runs(manager, monkeypatch, phase, resolving):
+    deadline = dt_util.now() + timedelta(days=1)
+    record = await create(
+        manager,
+        expires_at=deadline.isoformat(),
+        repeat_policy="once",
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    if resolving:
+        await manager.async_trigger_now(record)
+    events = []
+    manager.subscribe(events.append)
+    identity = delivery._delivery_identity
+
+    def advance_clock(*args, **kwargs):
+        monkeypatch.setattr(dt_util, "now", lambda *args, **kwargs: deadline)
+
+    async def lookup(*args):
+        if phase == "identity":
+            advance_clock()
+        return await identity(*args)
+
+    async def render(*args):
+        if phase == "render":
+            advance_clock()
+        return "Text"
+
+    post = Mock(side_effect=advance_clock)
+    monkeypatch.setattr(core, "async_render", render)
+    monkeypatch.setattr(delivery, "_delivery_identity", lookup)
+    monkeypatch.setattr(delivery.persistent_notification, "async_create", post)
+    monkeypatch.setattr(core, "async_deliver", delivery.async_deliver)
+    if resolving:
+        await manager._async_resolve(record.id, record.revision, {"type": "state"})
+    else:
+        await manager.async_trigger_now(record)
+
+    assert post.call_count == int(phase == "provider")
+    assert record.notification_count == int(resolving or phase == "provider")
+    assert record.status == on_disk(manager)[0]["status"] == "expired"
+    await manager._async_expire(record.id, record.revision)
+    assert [item["event"] for item in events] == ["expired"]
+    assert not manager._delivery_store()
+
+
+@pytest.mark.parametrize("keep_first", [False, True])
+async def test_pending_owner_check_only_resolves_the_original_attempt(
+    manager, monkeypatch, keep_first
+):
+    """Retry the same slot at the same timestamp while an earlier check waits."""
+    record = await create(manager, resolve_when=DOOR, repeat_policy="once")
+    now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda *args, **kwargs: now)
+    sending, finish = asyncio.Event(), asyncio.Event()
+    checking, release = asyncio.Event(), asyncio.Event()
+    authorize = manager._async_check_observation_access
+
+    async def provider(*args, **kwargs):
+        sending.set()
+        await finish.wait()
+        return [{"channel": "stub", "success": keep_first}]
+
+    async def check(watch):
+        if not checking.is_set():
+            checking.set()
+            await release.wait()
+        await authorize(watch)
+
+    core.async_deliver.side_effect = provider
+    delivery_task = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(sending.wait(), 3)
+    monkeypatch.setattr(manager, "_async_check_observation_access", check)
+    resolving = asyncio.create_task(
+        manager._async_resolve(record.id, record.revision, {"type": "state"})
+    )
+    try:
+        await asyncio.wait_for(checking.wait(), 3)
+        finish.set()
+        await asyncio.wait_for(delivery_task, 3)
+        if not keep_first:
+            assert record.notification_count == 0
+            core.async_deliver.side_effect = None
+            await manager.async_trigger_now(record)
+        assert record.notification_count == 1 and record.active_occurrence
+    finally:
+        finish.set()
+        release.set()
+        await asyncio.wait_for(resolving, 3)
+
+    assert record.status == ("resolved" if keep_first else "active")
+    assert on_disk(manager)[0]["active_occurrence"] is not keep_first
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("queued", [False, True])
+async def test_expiry_during_resolution_save_preserves_the_cleanup_policy(
+    manager, monkeypatch, clear, queued
+):
+    deadline = dt_util.now() + timedelta(days=1)
+    record = await create(
+        manager,
+        expires_at=deadline.isoformat(),
+        repeat_policy="once",
+        resolve_when={"type": "event", "event_type": "closed"},
+        clear_on_resolve=clear,
+        resolved_message="Back to normal",
+    )
+    save = manager.store.async_save
+    dismiss = Mock()
+    monkeypatch.setattr(core, "async_clear", dismiss)
+    resolution = {"type": "event", "event_type": "closed"}
+
+    async def expire_during_save():
+        saved = await save()
+        if record.status == "resolved":
+            monkeypatch.setattr(dt_util, "now", lambda *args, **kwargs: deadline)
+        return saved
+
+    async def deliver(*args, **kwargs):
+        if queued:
+            await manager._async_resolve(record.id, record.revision, resolution)
+        return OK
+
+    monkeypatch.setattr(manager.store, "async_save", expire_during_save)
+    core.async_deliver.side_effect = deliver
+    await manager.async_trigger_now(record)
+    if not queued:
+        await manager._async_resolve(record.id, record.revision, resolution)
+    assert record.status == on_disk(manager)[0]["status"] == "expired"
+    assert dismiss.call_count == int(clear)
+    if clear:
+        dismiss.assert_called_once_with(manager.hass, record.id)
+    assert core.async_deliver.await_count == 1
