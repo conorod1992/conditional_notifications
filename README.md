@@ -715,7 +715,9 @@ The integration saves the occurrence count before calling providers. It releases
 
 Watches can listen for another watch's lifecycle events. Each watch participates at most once in a recent chain, with a limit of 16 hops. Only successful deliveries emit `conditional_notifications_triggered`.
 
-Concurrent callbacks re-check the current record revision and status before accepting an occurrence.
+The integration rechecks the watch before dispatch. If it expires while the message is being rendered, the send is skipped. A provider may still finish a send that was already in progress. That result appears in History without firing a late trigger event for the expired watch.
+
+When a resolution arrives during delivery and still applies, the integration saves it with the outcome. It publishes the trigger before the resolution. A newer alert supersedes a pending resolution message for the previous alert.
 
 The integration deliberately supports a bounded set of trigger and condition definitions rather than arbitrary action execution.
 

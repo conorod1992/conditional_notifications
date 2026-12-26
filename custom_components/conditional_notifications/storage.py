@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -16,6 +15,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util.file import WriteError
 from homeassistant.util.json import SerializationError
 
+from .async_utils import async_drain_on_cancel
 from .const import DOMAIN, STORAGE_KEY, STORAGE_VERSION
 from .models import HistoryItem, NotificationRecord, parse_datetime
 
@@ -49,17 +49,7 @@ class _VersionedStore(Store[dict[str, Any]]):
         # Once the executor starts, cancellation cannot stop the atomic rename.
         # Shield both stages so a later rollback is always written last.
         write = self.hass.async_create_task(save(), eager_start=True)
-        try:
-            return await asyncio.shield(write)
-        except asyncio.CancelledError:
-            # A caller cancellation and entry unload can both cancel this task.
-            draining = asyncio.gather(write, return_exceptions=True)
-            while not draining.done():
-                try:
-                    await asyncio.shield(draining)
-                except asyncio.CancelledError:
-                    continue
-            raise
+        return await async_drain_on_cancel(write)
 
     async def _async_write_data(self, data: dict[str, Any]) -> None:
         # HA's Store coalesces snapshots and catches serialization and disk

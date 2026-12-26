@@ -25,6 +25,11 @@ class DeliveryReservations:
     _last_confirmed: int = 0
     _last_result: int = 0
 
+    @property
+    def rolled_back(self) -> bool:
+        """All attempts in this group ended without retaining an occurrence."""
+        return not self.pending and not self._last_confirmed
+
     def reserve(self, record: NotificationRecord, accepted_at: str) -> int:
         self._sequence += 1
         self.pending[self._sequence] = (accepted_at, asyncio.current_task())
