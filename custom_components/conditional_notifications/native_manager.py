@@ -509,13 +509,6 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             CURRENT_CONDITION_CHECKERS.reset(checker_token)
             CURRENT_TRIGGER.reset(trigger_token)
 
-    async def _async_resolve(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
-        record = self.store.records.get(record_id)
-        if record is None or record.revision != revision or not record.active_occurrence:
-            return
-        if await self._async_authorize_occurrence(record, revision):
-            await super()._async_resolve(record_id, revision, trigger)
-
     async def async_test(self, record: NotificationRecord) -> dict[str, Any]:
         self._require_current_record(record)
         if not await self._async_authorize_occurrence(record, record.revision):

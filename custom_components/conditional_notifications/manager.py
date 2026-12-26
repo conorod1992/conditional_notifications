@@ -1216,10 +1216,18 @@ class NotificationManager:
                 )
                 if not await self._async_authorize_occurrence(record, revision):
                     return
+                if record.status == "expired":
+                    return
                 # If an unexpected provider exception escapes, dispatch is uncertain.
                 interrupted = True
                 results = await async_deliver(
-                    self.hass, record, title, message, self.options["delivery"]
+                    self.hass,
+                    record,
+                    title,
+                    message,
+                    self.options["delivery"],
+                    is_current=lambda: self._revision_live(record, revision)
+                    and record.status != "expired",
                 )
                 delivered = any(r["success"] for r in results)
                 interrupted = False
@@ -1355,10 +1363,22 @@ class NotificationManager:
 
     async def _async_resolve(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
         record = self.store.records.get(record_id)
-        if record is None or not self._revision_live(record, revision):
+        if (
+            record is None
+            or not record.active_occurrence
+            or not self._revision_live(record, revision)
+        ):
+            return
+        # An older transition may finish its owner lookup after a second alert.
+        occurrence = record.notification_count
+        if not await self._async_authorize_occurrence(record, revision):
             return
         async with self._lock(record_id):
-            if not self._revision_live(record, revision) or not record.active_occurrence:
+            if (
+                not self._revision_live(record, revision)
+                or not record.active_occurrence
+                or record.notification_count != occurrence
+            ):
                 return
             inflight = (record_id, revision)
             if inflight in self._delivery_store():
@@ -1367,7 +1387,6 @@ class NotificationManager:
             if not self._lifecycle_events.accept(record_id, trigger):
                 return
             record.active_occurrence = False
-            occurrence = record.notification_count
             policy = record.definition["repeat_policy"]
             complete = policy == "once" or (policy == "limited" and record.remaining() == 0)
             record.enabled = not complete
@@ -1439,10 +1458,11 @@ class NotificationManager:
                 title,
                 message,
                 self.options["delivery"],
+                is_current=lambda: self._resolution_is_current(record, revision, occurrence),
             )
             if not any(result["success"] for result in results):
                 async with self._lock(record_id):
-                    if not self._revision_live(record, revision):
+                    if not self._resolution_is_current(record, revision, occurrence):
                         return
                     self._add_history(
                         record,
@@ -1530,7 +1550,13 @@ class NotificationManager:
             if not await self._async_authorize_occurrence(record, revision):
                 return
             results = await async_deliver(
-                self.hass, record, title, message, self.options["delivery"]
+                self.hass,
+                record,
+                title,
+                message,
+                self.options["delivery"],
+                is_current=lambda: self._revision_live(record, revision)
+                and record.status == "expired",
             )
             async with self._lock(record_id):
                 if not self._revision_live(record, revision) or record.status != "expired":
@@ -1577,6 +1603,7 @@ class NotificationManager:
             message,
             self.options["delivery"],
             test=True,
+            is_current=lambda: self._revision_live(record, revision),
         )
         return {
             "id": record.id,

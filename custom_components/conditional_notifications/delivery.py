@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
@@ -141,10 +142,21 @@ async def async_deliver(
     defaults: dict[str, Any],
     *,
     test: bool = False,
+    is_current: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Deliver independently and concurrently across configured channels."""
     delivery = merge_delivery(defaults, record.definition.get("delivery", {}))
     identity = await _delivery_identity(hass, record)
+
+    def obsolete(channel: str) -> dict[str, Any] | None:
+        # Owner lookup and scheduling concurrent channels can both yield to
+        # a deletion, expiry, edit, reload or newer occurrence.
+        if is_current is None or is_current():
+            return None
+        return {"channel": channel, "success": False, "error": "Watch changed before delivery"}
+
+    if skipped := obsolete("watch"):
+        return [skipped]
     if identity is None:
         return [
             {
@@ -176,6 +188,8 @@ async def async_deliver(
             )
 
     async def deliver_notify_entity(entity_id: str) -> dict[str, Any]:
+        if skipped := obsolete(entity_id):
+            return skipped
         try:
             await _async_service_call(
                 hass,
@@ -190,6 +204,8 @@ async def async_deliver(
             return {"channel": entity_id, "success": False, "error": _error_text(err)}
 
     async def deliver_assist_satellite(entity_id: str) -> dict[str, Any]:
+        if skipped := obsolete(entity_id):
+            return skipped
         try:
             await _async_service_call(
                 hass,
@@ -204,6 +220,8 @@ async def async_deliver(
             return {"channel": entity_id, "success": False, "error": _error_text(err)}
 
     async def deliver_notify_service(service: str) -> dict[str, Any]:
+        if skipped := obsolete(service):
+            return skipped
         if context is not None and not owner_is_admin:
             return {
                 "channel": service,

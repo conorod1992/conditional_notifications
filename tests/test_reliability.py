@@ -2120,3 +2120,124 @@ async def test_superseded_resolution(manager, monkeypatch, during, superseded_by
     assert record.status == on_disk(manager)[0]["status"] == expected
     core.async_deliver.assert_not_awaited()
     assert not events
+
+
+async def test_resolution_waiting_on_owner_lookup_cannot_clear_a_new_alert(manager, monkeypatch):
+    record = await create(manager, resolve_when=DOOR)
+    await manager.async_trigger_now(record)
+    started, release = asyncio.Event(), asyncio.Event()
+    check = manager._async_check_observation_access
+
+    async def hold_first(watch):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+        await check(watch)
+
+    monkeypatch.setattr(manager, "_async_check_observation_access", hold_first)
+    pending = asyncio.create_task(
+        manager._async_resolve(record.id, record.revision, {"type": "state"})
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        await manager._async_resolve(record.id, record.revision, {"type": "state"})
+        await manager.async_trigger_now(record)
+        assert record.notification_count == 2 and record.active_occurrence
+    finally:
+        release.set()
+        await asyncio.wait_for(pending, 3)
+    assert record.active_occurrence and on_disk(manager)[0]["active_occurrence"]
+
+
+@pytest.mark.parametrize("phase", ["test", "resolution", "expiry"])
+async def test_owner_lookup_finishing_after_delete_cannot_deliver(manager, monkeypatch, phase):
+    ordinary_user(manager)
+    record = await create(
+        manager,
+        "owner",
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+        resolved_message="Back to normal",
+    )
+    if phase == "resolution":
+        await manager.async_trigger_now(record)
+        operation = manager._async_resolve(record.id, record.revision, {"type": "state"})
+    elif phase == "test":
+        operation = manager.async_test(record)
+    else:
+        operation = manager._async_expire(record.id, record.revision)
+    started, release = asyncio.Event(), asyncio.Event()
+    identity = delivery._delivery_identity
+
+    async def hold(*args):
+        started.set()
+        await release.wait()
+        return await identity(*args)
+
+    send = AsyncMock()
+    post = Mock()
+    manager.options["delivery"] = {
+        "persistent_notification": True,
+        "notify_entities": ["notify.phone"],
+    }
+    monkeypatch.setattr(delivery.persistent_notification, "async_create", post)
+    monkeypatch.setattr(delivery, "_async_service_call", send)
+    monkeypatch.setattr(delivery, "_delivery_identity", hold)
+    monkeypatch.setattr(core, "async_deliver", delivery.async_deliver)
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        await manager.async_delete(record)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 3)
+    send.assert_not_awaited()
+    post.assert_not_called()
+    assert not on_disk(manager)
+
+
+async def test_expiry_during_render_prevents_dispatch_and_releases_slot(manager, monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args):
+        started.set()
+        await release.wait()
+        return "Text"
+
+    record = await create(manager, expires_at=(dt_util.now() + timedelta(days=1)).isoformat())
+    monkeypatch.setattr(core, "async_render", hold)
+    task = asyncio.create_task(manager.async_trigger_now(record))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        await manager._async_expire(record.id, record.revision)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 3)
+    core.async_deliver.assert_not_awaited()
+    assert record.status == "expired" and record.qualifying_match_seen
+    assert record.notification_count == on_disk(manager)[0]["notification_count"] == 0
+
+
+async def test_remaining_channels_recheck_watch_after_local_delivery(manager, monkeypatch):
+    record = await create(manager)
+    post = Mock()
+    send = AsyncMock()
+    monkeypatch.setattr(delivery.persistent_notification, "async_create", post)
+    monkeypatch.setattr(delivery, "_async_service_call", send)
+    results = await delivery.async_deliver(
+        manager.hass,
+        record,
+        "Lab",
+        "Ready",
+        {
+            "persistent_notification": True,
+            "notify_entities": ["notify.phone"],
+            "assist_satellites": ["assist_satellite.lab"],
+            "notify_services": ["mobile_app_home"],
+        },
+        is_current=lambda: not post.called,
+    )
+    post.assert_called_once()
+    send.assert_not_awaited()
+    assert [row["success"] for row in results] == [True, False, False, False]
