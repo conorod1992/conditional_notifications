@@ -102,6 +102,18 @@ class HistoryItem:
     details: dict[str, Any] = field(default_factory=dict)
     owner_id: str | None = None
 
+    def as_dict(self) -> dict[str, Any]:
+        """Snapshot the immutable event fields for storage or the panel."""
+        return {
+            "id": self.id,
+            "notification_id": self.notification_id,
+            "timestamp": self.timestamp,
+            "event": self.event,
+            "summary": self.summary,
+            "details": self.details,
+            "owner_id": self.owner_id,
+        }
+
     @classmethod
     def create(
         cls,
@@ -157,6 +169,14 @@ class NotificationRecord:
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def storage_snapshot(self) -> dict[str, Any]:
+        """Freeze scalar progress without deep-copying every unchanged definition.
+
+        The manager replaces definitions, trigger snapshots and delivery results
+        as units. External readers still receive a detached copy via as_dict.
+        """
+        return {key: getattr(self, key) for key in self.__dataclass_fields__}
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NotificationRecord:
         """Restore one record only when its persisted envelope is structurally safe."""
@@ -168,7 +188,7 @@ class NotificationRecord:
 
         for key in ("id", "name", "created_at", "updated_at"):
             value = values.get(key)
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"record {key} must be a non-empty string")
 
         for key in ("created_at", "updated_at"):

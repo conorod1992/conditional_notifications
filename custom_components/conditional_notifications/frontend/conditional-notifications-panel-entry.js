@@ -2,6 +2,17 @@ import { ConditionalNotificationsPanel as BasePanel } from "./conditional-notifi
 
 let nativeSelectorLoadPromise;
 
+export function definitionChanges(original, definition) {
+  const changes = structuredClone(definition);
+  for (const key of Object.keys(original || {})) {
+    if (!Object.hasOwn(definition, key) && key !== "enabled")
+      changes[key] = null;
+  }
+  if (!definition.expires_at && original?.expires_at)
+    changes.notify_on_expiry = false;
+  return changes;
+}
+
 function getDefinitionValue(definition, path) {
   return path.split(".").reduce((value, part) => value?.[part], definition);
 }
@@ -506,6 +517,7 @@ class ConditionalNotificationsPanel extends BasePanel {
   }
 
   setEditorSavingState(saving) {
+    this.editorSaving = saving;
     const dialog = this.shadowRoot?.querySelector(".dialog");
     if (!dialog) return;
     dialog.setAttribute("aria-busy", String(saving));
@@ -550,8 +562,12 @@ class ConditionalNotificationsPanel extends BasePanel {
     if (this._conditionalNotificationsSavePromise) {
       return this._conditionalNotificationsSavePromise;
     }
-    const definition = this.editor.definition;
+    const submitted = this.editor;
+    const definition = structuredClone(submitted.definition);
     this.errors = this.validate(definition);
+    if (this.editor.repairDelivery && !this.editor.deliveryReviewed)
+      this.errors.delivery =
+        "Review the corrected delivery settings before restoring this watch.";
     if (Object.keys(this.errors).length) {
       this.showToast("Check the highlighted fields");
       this.render();
@@ -573,7 +589,10 @@ class ConditionalNotificationsPanel extends BasePanel {
           await this.hass.callWS({
             type: "conditional_notifications/update",
             notification_id: this.editor.id,
-            changes: definition,
+            changes: definitionChanges(
+              this.editor.original?.definition,
+              definition,
+            ),
             expected_revision: this.editor.original?.revision,
           });
         } else {
@@ -582,11 +601,15 @@ class ConditionalNotificationsPanel extends BasePanel {
             definition,
           });
         }
+        if (this.editor !== submitted) return;
         this.dirty = false;
+        this.editorSaving = false;
+        this._conditionalNotificationsSavePromise = undefined;
         this.closeEditor(true);
         this.showToast(editing ? "Changes saved" : "Notification created");
-        await this.refresh();
+        await this.refresh(true);
       } catch (error) {
+        if (this.editor !== submitted) return;
         if (error?.code === "invalid_definition") {
           const message = error.message || String(error);
           const separator = message.indexOf(":");
@@ -603,7 +626,7 @@ class ConditionalNotificationsPanel extends BasePanel {
         if (this._conditionalNotificationsSavePromise === promise) {
           this._conditionalNotificationsSavePromise = undefined;
         }
-        if (this.editor) this.setEditorSavingState?.(false);
+        if (this.editor === submitted) this.setEditorSavingState?.(false);
       }
     })();
     this._conditionalNotificationsSavePromise = promise;

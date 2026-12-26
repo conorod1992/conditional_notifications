@@ -96,6 +96,11 @@ class NotificationManager:
     def _is_shutting_down(self) -> bool:
         return bool(getattr(self, "_shutting_down", False))
 
+    def require_available(self) -> None:
+        """Reject stale handles retained across an entry reload."""
+        if self._is_shutting_down():
+            raise HomeAssistantError("Conditional Notifications is reloading")
+
     def _schedule_task(self, coroutine: Any) -> asyncio.Task[Any] | None:
         """Create a task owned by this manager so unload can cancel it safely."""
         if self._is_shutting_down():
@@ -109,6 +114,7 @@ class NotificationManager:
         return task
 
     def _require_current_record(self, record: NotificationRecord) -> NotificationRecord:
+        self.require_available()
         current = self.store.records.get(record.id)
         if current is not record:
             raise NotFound(f"Conditional notification '{record.id}' no longer exists")
@@ -300,24 +306,59 @@ class NotificationManager:
     def can_access(self, record: NotificationRecord, user_id: str | None, is_admin: bool) -> bool:
         return is_admin or record.owner_id is None or record.owner_id == user_id
 
+    def _visible_history(
+        self, user_id: str | None, is_admin: bool, notification_id: str | None
+    ) -> list[HistoryItem]:
+        """Apply ownership before counting, finding cursors or exposing results."""
+        return [
+            item
+            for item in reversed(self.store.history)
+            if (not notification_id or item.notification_id == notification_id)
+            and (
+                is_admin
+                or item.owner_id == user_id
+                or (
+                    item.owner_id is None
+                    and (record := self.store.records.get(item.notification_id)) is not None
+                    and self.can_access(record, user_id, False)
+                )
+            )
+        ]
+
     def history_for_user(
         self, user_id: str | None, is_admin: bool, notification_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """Return retained history without losing ownership after deletion."""
-        items = self.store.history_for(notification_id)
-        if is_admin:
-            return items
-        accessible_records = {
-            record.id
-            for record in self.store.records.values()
-            if self.can_access(record, user_id, False)
-        }
+        """Return the full retained history for existing clients."""
         return [
-            item
-            for item in items
-            if item["owner_id"] == user_id
-            or (item["owner_id"] is None and item["notification_id"] in accessible_records)
+            item.as_dict() for item in self._visible_history(user_id, is_admin, notification_id)
         ]
+
+    def history_page_for_user(
+        self,
+        user_id: str,
+        is_admin: bool,
+        notification_id: str | None,
+        *,
+        limit: int,
+        before: str | None = None,
+        since: str | None = None,
+    ) -> dict[str, Any]:
+        """Page by stable event ID. A missing cursor resets to the latest page."""
+        rows = self._visible_history(user_id, is_admin, notification_id)
+        cursor = before or since
+        position = (
+            next((i for i, row in enumerate(rows) if row.id == cursor), None) if cursor else None
+        )
+        reset = cursor is not None and (position is None or bool(since and position > limit))
+        start = position + 1 if before and position is not None else 0
+        stop = position if since and position is not None and not reset else start + limit
+        page = rows[start:stop]
+        return {
+            "items": [item.as_dict() for item in page],
+            "total": len(rows),
+            "next_cursor": page[-1].id if page and stop < len(rows) else None,
+            "reset": reset,
+        }
 
     @staticmethod
     def _definition_is_semantic_change(
@@ -325,7 +366,6 @@ class NotificationManager:
     ) -> bool:
         semantic_fields = {
             "triggers",
-            "conditions",
             "repeat_policy",
             "max_notifications",
             "available_from",
@@ -337,7 +377,9 @@ class NotificationManager:
             "resolve_when",
             "clear_on_resolve",
         }
-        return any(old_definition.get(key) != new_definition.get(key) for key in semantic_fields)
+        return old_definition.get("conditions", []) != new_definition.get("conditions", []) or any(
+            old_definition.get(key) != new_definition.get(key) for key in semantic_fields
+        )
 
     @staticmethod
     def _completed_naturally(record: NotificationRecord) -> bool:
@@ -517,7 +559,31 @@ class NotificationManager:
             self._require_expected_revision(record, expected_revision)
             self._ensure_not_delivering(record.id)
             merged = deepcopy(record.definition)
-            merged.update(changes)
+            # Omission remains a patch. Explicit null clears optional values,
+            # including optional message templates that otherwise require strings.
+            removable = {
+                "description",
+                "semantic_key",
+                "cooldown",
+                "debounce",
+                "expires_at",
+                "available_from",
+                "active_window",
+                "resolve_when",
+                "expiry_message",
+                "expiry_title",
+                "resolved_message",
+                "resolved_title",
+                "match_current_state",
+                "clear_on_resolve",
+                "match_window",
+                "max_notifications",
+            }
+            for key, value in changes.items():
+                if key in removable and value is None:
+                    merged.pop(key, None)
+                else:
+                    merged[key] = value
             merged["name"] = changes.get("name", record.name)
             normalized = await self._async_validate_definition_for_owner(merged, record.owner_id)
             requested_enabled = bool(normalized.pop("enabled", record.enabled))
@@ -624,6 +690,8 @@ class NotificationManager:
                 return record.public_dict(dt_util.now())
             self._ensure_not_delivering(record.id)
             candidate = replace(record, enabled=enabled)
+            if enabled and record.status == "error":
+                candidate.last_ignored_reason = None
             candidate.status = (
                 "paused" if candidate.paused else ("watching" if enabled else "disabled")
             )
@@ -1349,11 +1417,27 @@ class NotificationManager:
         current = self.store.records.get(record.id)
         return current.public_dict(dt_util.now()) if current else {"id": record.id, "deleted": True}
 
-    async def async_clear_history(self, notification_id: str | None = None) -> dict[str, Any]:
+    async def async_clear_history(
+        self, notification_id: str | None = None, *, clear_snapshots: bool = False
+    ) -> dict[str, Any]:
+        self.require_available()
         before = len(self.store.history)
+        if notification_id is not None and not notification_id.strip():
+            raise DefinitionError("notification_id", "cannot be blank")
+        if clear_snapshots:
+            targets = [
+                record
+                for record in self.store.records.values()
+                if notification_id is None or notification_id == record.id
+            ]
+            for record in targets:
+                self._ensure_not_delivering(record.id)
+                if self._lock(record.id).locked():
+                    raise RevisionConflict("A watch is being updated. Try again when it finishes.")
+            for record in targets:
+                record.last_trigger = None
+                record.last_delivery = []
         if notification_id is not None:
-            if not notification_id.strip():
-                raise DefinitionError("notification_id", "cannot be blank")
             self.store.history = [
                 item for item in self.store.history if item.notification_id != notification_id
             ]
@@ -1361,6 +1445,8 @@ class NotificationManager:
             self.store.history.clear()
         removed = before - len(self.store.history)
         await self.store.async_save()
-        if removed:
+        if clear_snapshots:
+            self.broadcast_reload()
+        elif removed:
             self._broadcast("history_cleared", None, "")
         return {"removed": removed}

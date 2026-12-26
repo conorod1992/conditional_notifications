@@ -61,6 +61,16 @@ def merge_delivery(defaults: dict[str, Any], override: dict[str, Any]) -> dict[s
         }
     if companion := override.get("companion"):
         delivery["companion"] = deepcopy(companion)
+    for key in ("notify_entities", "assist_satellites"):
+        if key in delivery:
+            delivery[key] = list(dict.fromkeys(delivery[key]))
+    if "notify_services" in delivery:
+        # HA accepts both mobile_app_phone and notify.mobile_app_phone.
+        delivery["notify_services"] = list(
+            dict.fromkeys(
+                name if "." in name else f"notify.{name}" for name in delivery["notify_services"]
+            )
+        )
     return delivery
 
 

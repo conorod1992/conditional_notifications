@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any
+from uuid import uuid4
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -14,6 +16,12 @@ from .const import STORAGE_KEY, STORAGE_VERSION
 from .models import HistoryItem, NotificationRecord, parse_datetime
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=8192)
+def _history_time(timestamp: str) -> datetime | None:
+    """Only cache parsed timestamps. Do not retain pruned payloads or records."""
+    return parse_datetime(timestamp)
 
 
 class _VersionedStore(Store[dict[str, Any]]):
@@ -80,6 +88,19 @@ class NotificationStore:
                 continue
             self.records[record.id] = record
 
+        self.repair_ids_changed = False
+        used_ids = set(self.records)
+        for item in self.invalid_records:
+            original = item.get("id")
+            if not isinstance(original, str) or not original.strip() or original in used_ids:
+                # Never key a repair by the ID of a different (possibly live)
+                # watch. The replacement key becomes the restored watch's ID.
+                item["original_id"] = original
+                item["id"] = uuid4().hex
+                self.invalid_reasons[item["id"]] = "Stored ID is missing or duplicated"
+                self.repair_ids_changed = True
+            used_ids.add(item["id"])
+
         self.history = []
         for item in data.get("history", []):
             try:
@@ -103,7 +124,10 @@ class NotificationStore:
                     )
                 ):
                     raise ValueError("invalid history fields")
-                if parse_datetime(history_item.timestamp) is None:
+                if (
+                    not isinstance(history_item.timestamp, str)
+                    or _history_time(history_item.timestamp) is None
+                ):
                     raise ValueError("history timestamp is required")
                 self.history.append(history_item)
             except (TypeError, ValueError) as err:
@@ -114,21 +138,10 @@ class NotificationStore:
     async def async_save(self) -> None:
         await self._store.async_save(
             {
-                "records": [record.as_dict() for record in self.records.values()],
+                "records": [record.storage_snapshot() for record in self.records.values()],
                 "invalid_records": list(self.invalid_records),
                 "invalid_reasons": dict(self.invalid_reasons),
-                "history": [
-                    {
-                        "id": item.id,
-                        "notification_id": item.notification_id,
-                        "timestamp": item.timestamp,
-                        "event": item.event,
-                        "summary": item.summary,
-                        "details": item.details,
-                        "owner_id": item.owner_id,
-                    }
-                    for item in self.history
-                ],
+                "history": [item.as_dict() for item in self.history],
             }
         )
 
@@ -142,7 +155,7 @@ class NotificationStore:
         cutoff = datetime.now().astimezone() - timedelta(days=days)
         retained: list[HistoryItem] = []
         for entry in self.history:
-            timestamp = parse_datetime(entry.timestamp)
+            timestamp = _history_time(entry.timestamp)
             if timestamp is not None and timestamp >= cutoff:
                 retained.append(entry)
         self.history = retained[-maximum:]
@@ -152,15 +165,4 @@ class NotificationStore:
         items = self.history
         if notification_id:
             items = [item for item in items if item.notification_id == notification_id]
-        return [
-            {
-                "id": item.id,
-                "notification_id": item.notification_id,
-                "timestamp": item.timestamp,
-                "event": item.event,
-                "summary": item.summary,
-                "details": item.details,
-                "owner_id": item.owner_id,
-            }
-            for item in reversed(items)
-        ]
+        return [item.as_dict() for item in reversed(items)]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from custom_components.conditional_notifications.const import DOMAIN
@@ -204,7 +204,7 @@ def test_named_trigger_does_not_allow_user_to_activate_system_record() -> None:
 @pytest.mark.asyncio
 async def test_authenticated_llm_cannot_mutate_shared_record() -> None:
     shared = record(None)
-    manager = SimpleNamespace(
+    manager = Mock(
         resolve=lambda *_args, **_kwargs: shared,
         async_update=AsyncMock(),
     )
@@ -217,7 +217,7 @@ async def test_authenticated_llm_cannot_mutate_shared_record() -> None:
 
     result = await tool.async_call(hass, tool_input, llm_context)
 
-    assert result["error"] == "forbidden"
+    assert getattr(result, "data", result)["error"] == "forbidden"
     manager.async_update.assert_not_awaited()
 
 
@@ -225,7 +225,8 @@ async def test_authenticated_llm_cannot_mutate_shared_record() -> None:
 async def test_userless_llm_can_manage_system_owned_record() -> None:
     shared = record(None)
     updated = {"id": shared.id, "message": "changed"}
-    manager = SimpleNamespace(
+    manager = Mock(
+        options={},
         resolve=lambda *_args, **_kwargs: shared,
         async_update=AsyncMock(return_value=updated),
     )
@@ -237,5 +238,5 @@ async def test_userless_llm_can_manage_system_owned_record() -> None:
 
     result = await tool.async_call(SimpleNamespace(), tool_input, llm_context)
 
-    assert result == updated
+    assert getattr(result, "data", result) == updated
     manager.async_update.assert_awaited_once()

@@ -98,7 +98,9 @@ def async_register_services(hass: HomeAssistant, manager: LifecycleNotificationM
             notification_id = record.id
         elif not is_admin:
             raise vol.Invalid("Only administrators may clear all history")
-        return await manager.async_clear_history(notification_id)
+        return await manager.async_clear_history(
+            notification_id, clear_snapshots=call.data.get("clear_snapshots", False)
+        )
 
     hass.services.async_register(
         DOMAIN,
@@ -161,7 +163,12 @@ def async_register_services(hass: HomeAssistant, manager: LifecycleNotificationM
         DOMAIN,
         "clear_history",
         clear_history,
-        schema=vol.Schema({vol.Optional("notification_id"): cv.string}),
+        schema=vol.Schema(
+            {
+                vol.Optional("notification_id"): cv.string,
+                vol.Optional("clear_snapshots"): cv.boolean,
+            }
+        ),
         supports_response=SupportsResponse.OPTIONAL,
     )
 

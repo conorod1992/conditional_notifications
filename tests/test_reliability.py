@@ -127,7 +127,9 @@ async def test_wrong_llm_reference_is_not_a_mutation(manager):
         context,
     )
     assert not record.paused
-    assert response["error"] == "not_found"
+    if hasattr(llm, "ToolResult"):
+        assert isinstance(response, llm.ToolResult) and response.error
+    assert getattr(response, "data", response)["error"] == "not_found"
 
 
 @pytest.mark.parametrize("reference", ["", "  ", "\n\t"])
@@ -1100,3 +1102,12 @@ async def test_live_native_variables_do_not_leak_into_another_slot(manager):
     assert record.notification_count == 1
     assert core.async_deliver.await_count == 1
     assert "variables" not in on_disk(manager)[0]["last_trigger"]
+
+
+async def test_title_only_edit_from_panel_preserves_progress(manager):
+    record = await create(manager, repeat_policy="once")
+    await manager.async_trigger_now(record)
+    assert not record.enabled
+    # The panel fills in an empty conditions list when a service did not supply one.
+    await manager.async_update(record, {**record.definition, "conditions": [], "title": "Renamed"})
+    assert (record.enabled, record.notification_count) == (False, 1)

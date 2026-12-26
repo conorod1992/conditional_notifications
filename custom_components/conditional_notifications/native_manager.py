@@ -44,6 +44,17 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             self.hass, record.definition, record.owner_id
         )
 
+    def _stop_observation(self, record: NotificationRecord) -> None:
+        """Keep valid watches recoverable after a change in owner permissions."""
+        if runtime := self._runtimes.pop(record.id, None):
+            runtime.cancel()
+        record.revision += 1
+        record.enabled = False
+        record.status = "error"
+        record.updated_at = utc_iso()
+        record.last_ignored_reason = "Observation stopped because owner permissions changed"
+        self._add_history(record, "error", record.last_ignored_reason)
+
     async def _async_authorize_occurrence(self, record: NotificationRecord, revision: int) -> bool:
         """Stop before recording data if an owner's observation rights changed."""
         try:
@@ -52,14 +63,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             async with self._lock(record.id):
                 if self.store.records.get(record.id) is not record or record.revision != revision:
                     return False
-                if runtime := self._runtimes.pop(record.id, None):
-                    runtime.cancel()
-                record.revision += 1
-                record.enabled = False
-                record.status = "error"
-                record.updated_at = utc_iso()
-                record.last_ignored_reason = "Observation stopped because owner permissions changed"
-                self._add_history(record, "error", record.last_ignored_reason)
+                self._stop_observation(record)
                 await self.store.async_save()
             self._broadcast("error", record, record.id)
             return False
@@ -69,28 +73,42 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             and record.revision == revision
         )
 
+    async def _async_validate_definition(self, definition: dict[str, Any]) -> dict[str, Any]:
+        normalized = validate_definition(definition)
+        await async_validate_native_definition(self.hass, normalized)
+        self._validate_templates(normalized)
+        return normalized
+
     async def _async_validate_definition_for_owner(
         self, definition: dict[str, Any], owner_id: str | None
     ) -> dict[str, Any]:
-        normalized = validate_definition(definition)
-        await async_validate_native_definition(self.hass, normalized)
+        normalized = await self._async_validate_definition(definition)
         await async_validate_observation_access(self.hass, normalized, owner_id)
         await async_validate_native_observation_access(self.hass, normalized, owner_id)
-        self._validate_templates(normalized)
         return normalized
 
     async def async_initialize(self) -> None:
         """Load both legacy and native definitions without migrating stored records."""
         self._shutting_down = False
         await self.store.async_load()
-        needs_save = self._prune_history()
+        needs_save = self._prune_history() or getattr(self.store, "repair_ids_changed", False)
         for record in list(self.store.records.values()):
             try:
-                normalized = await self._async_validate_definition_for_owner(
-                    record.definition, record.owner_id
-                )
+                normalized = await self._async_validate_definition(record.definition)
                 normalized.pop("enabled", None)
                 record.definition = normalized
+                try:
+                    await self._async_check_observation_access(record)
+                except DefinitionError:
+                    # A permissions change doesn't invalidate the saved definition.
+                    # Do not attach triggers or expiry timers until access returns.
+                    if record.enabled or (
+                        record.status not in {"error", "expired"}
+                        and not self._completed_naturally(record)
+                    ):
+                        self._stop_observation(record)
+                        needs_save = True
+                    continue
                 previously_active = record.active_occurrence
                 await self.async_rebuild(record, prove_current_durations=True)
                 needs_save |= previously_active != record.active_occurrence
@@ -134,6 +152,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         return [
             {
                 "id": item.get("id"),
+                "owner_id": item.get("owner_id"),
                 "name": item.get("name", "Invalid notification"),
                 "definition": deepcopy(item.get("definition", {})),
                 "reason": self.store.invalid_reasons.get(
@@ -158,10 +177,11 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 raise NotFound("Quarantined notification was not found")
             if record_id in self.store.records:
                 raise DefinitionError("id", "a live record already uses this ID")
-            normalized = await self._async_validate_definition_for_owner(
-                definition, item.get("owner_id")
-            )
-            record = NotificationRecord.create(normalized, item.get("owner_id"))
+            owner_id = item.get("owner_id")
+            if owner_id is not None and (not isinstance(owner_id, str) or not owner_id.strip()):
+                raise DefinitionError("owner_id", "cannot restore a watch with an invalid owner")
+            normalized = await self._async_validate_definition_for_owner(definition, owner_id)
+            record = NotificationRecord.create(normalized, owner_id)
             record.id = record_id
             record.enabled = bool(normalized.pop("enabled", True))
             record.status = "watching" if record.enabled else "disabled"
@@ -195,9 +215,11 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         self, candidate: NotificationRecord, *, allow_current: bool = False
     ) -> RuntimeSubscriptions | None:
         """Attach against a detached runtime. Callbacks ignore it until publication."""
+        self.require_available()
         if not candidate.enabled or candidate.paused or candidate.expiry_handled():
             return None
         await self._async_check_observation_access(candidate)
+        self.require_available()
         now = dt_util.now()
         expires = parse_datetime(candidate.definition.get("expires_at"))
         available = parse_datetime(candidate.definition.get("available_from"))

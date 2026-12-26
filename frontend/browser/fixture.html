@@ -24,15 +24,31 @@
       }
     }
     customElements.define("ha-selector", Selector);
-    customElements.define("ha-entity-picker", class extends Selector {});
+    customElements.define(
+      "ha-entity-picker",
+      class extends Selector {
+        connectedCallback() {
+          super.connectedCallback();
+          // Lit can finish its first update after a native selector has
+          // replaced this fallback picker, even when it is now detached.
+          queueMicrotask(() => {
+            if (!this.hass) window.unboundPickers.push(this.dataset.path);
+          });
+        }
+      },
+    );
     await import("/assets/conditional-notifications-panel-performance.js");
     window.boot = ({
       records = [],
       history = [],
       quarantined = [],
       admin = true,
+      deliveryDefaults = {},
+      testResult = null,
     } = {}) => {
       window.calls = [];
+      window.unboundPickers = [];
+      window.historyRows = history;
       const panel = document.createElement("conditional-notifications-panel");
       window.panel = panel;
       const defaults = {
@@ -40,11 +56,17 @@
         notify_entities: [],
         notify_services: [],
         assist_satellites: [],
+        ...deliveryDefaults,
       };
       const connection = {
         addEventListener() {},
         removeEventListener() {},
-        subscribeMessage: async () => () => {},
+        subscribeMessage: async (receive) => {
+          window.pushUpdate = receive;
+          return () => {
+            window.pushUpdate = undefined;
+          };
+        },
       };
       panel.hass = {
         user: { id: "user", is_admin: admin },
@@ -60,7 +82,27 @@
               await new Promise((resolve) => {
                 window.releaseHistory = resolve;
               });
-            return history;
+            const rows = request.notification_id
+              ? history.filter(
+                  (row) => row.notification_id === request.notification_id,
+                )
+              : history;
+            if (!request.limit) return rows;
+            const cursor = request.before || request.since;
+            const index = rows.findIndex((row) => row.id === cursor);
+            const reset = Boolean(
+              cursor && (index < 0 || (request.since && index > request.limit)),
+            );
+            const start = request.before && !reset ? index + 1 : 0;
+            const end = request.since && !reset ? index : start + request.limit;
+            const items = rows.slice(start, end);
+            return {
+              items,
+              total: rows.length,
+              reset,
+              next_cursor:
+                items.length && end < rows.length ? items.at(-1).id : null,
+            };
           }
           if (request.type.endsWith("/preferences"))
             return { delivery: defaults, time_zone: "Europe/Dublin" };
@@ -78,6 +120,7 @@
               window.releaseSave = resolve;
             });
           if (request.type.endsWith("/recover")) quarantined = [];
+          if (request.action === "test" && testResult) return testResult;
           return {
             id: "saved",
             delivery: [{ channel: "test", success: true }],

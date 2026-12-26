@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from collections.abc import Callable
 from typing import Any, override
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 from homeassistant.util.json import JsonObjectType
 
@@ -82,15 +84,37 @@ async def _identity(hass: HomeAssistant, context: llm.LLMContext) -> tuple[str |
 
 
 class _Tool(llm.Tool):
+    integration = DOMAIN
     manager: LifecycleNotificationManager
 
     def __init__(self, manager: LifecycleNotificationManager) -> None:
         self.manager = manager
 
+    @override
+    async def async_call(
+        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    ) -> llm.ToolResult | JsonObjectType:
+        """Use structured tool responses when supported by Home Assistant."""
+        self.manager.require_available()
+        data = await self._async_execute(hass, tool_input, llm_context)
+        if hasattr(llm, "ToolResult"):
+            return llm.ToolResult(data=data, error=bool(data.get("error")))
+        return data
+
+    @abstractmethod
+    async def _async_execute(
+        self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
+    ) -> JsonObjectType:
+        """Run a notification operation for the authenticated caller."""
+
     async def identity(
         self, hass: HomeAssistant, context: llm.LLMContext
     ) -> tuple[str | None, bool]:
-        return await _identity(hass, context)
+        identity = await _identity(hass, context)
+        self.manager.require_available()
+        if identity[0] is None and not self.manager.options.get("allow_userless_llm", True):
+            raise HomeAssistantError("A signed-in user is required for notification tools")
+        return identity
 
     async def record(
         self,
@@ -122,7 +146,7 @@ class CreateTool(_Tool):
     parameters = vol.Schema({vol.Required("definition"): _definition_schema()})
 
     @override
-    async def async_call(
+    async def _async_execute(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         user_id, _ = await self.identity(hass, llm_context)
@@ -131,19 +155,30 @@ class CreateTool(_Tool):
 
 class ListTool(_Tool):
     name = "ListConditionalNotifications"
-    description = "List or search the requesting user's conditional notifications and their status."
+    description = "List matching notification summaries. Use GetConditionalNotification for a complete definition."
     parameters = vol.Schema({vol.Optional("query"): str})
 
     @override
-    async def async_call(
+    async def _async_execute(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         user_id, is_admin = await self.identity(hass, llm_context)
-        return {
-            "notifications": self.manager.list_records(
-                user_id, is_admin, tool_input.tool_args.get("query")
-            )
-        }
+        rows = self.manager.list_records(user_id, is_admin, tool_input.tool_args.get("query"))
+        fields = (
+            "id",
+            "name",
+            "semantic_key",
+            "status",
+            "enabled",
+            "paused",
+            "notification_count",
+            "remaining_notifications",
+            "currently_active",
+            "next_eligible_at",
+            "active_occurrence",
+        )
+        # Definitions, templates and event payloads are only needed on inspection.
+        return {"notifications": [{key: row.get(key) for key in fields} for row in rows]}
 
 
 class GetTool(_Tool):
@@ -152,7 +187,7 @@ class GetTool(_Tool):
     parameters = vol.Schema({vol.Required("reference"): str, vol.Optional("entity_hint"): str})
 
     @override
-    async def async_call(
+    async def _async_execute(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         record = await self.record(hass, tool_input.tool_args, llm_context)
@@ -171,7 +206,7 @@ class UpdateTool(_Tool):
     )
 
     @override
-    async def async_call(
+    async def _async_execute(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         record = await self.record(hass, tool_input.tool_args, llm_context, write=True)
@@ -206,7 +241,7 @@ class ActionTool(_Tool):
     )
 
     @override
-    async def async_call(
+    async def _async_execute(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         args = tool_input.tool_args
@@ -241,6 +276,15 @@ class ConditionalNotificationsAPI(llm.API):
 
     @override
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
+        if not self.manager.options.get("allow_userless_llm", True) and (
+            llm_context.context is None or llm_context.context.user_id is None
+        ):
+            return llm.APIInstance(
+                api=self,
+                api_prompt="Notification tools require a signed-in user.",
+                llm_context=llm_context,
+                tools=[],
+            )
         return llm.APIInstance(
             api=self,
             api_prompt=(

@@ -203,10 +203,20 @@ test("history can show all retained records", async ({ page }) => {
   await boot(page, { records: [record()], history });
   await page.locator('[data-tab="history"]').click();
   await expect(page.locator("#more-history")).toBeVisible();
+  await expect(page.locator(".history-item")).toHaveCount(200);
   await page.locator("#more-history").click();
   await page.locator("#more-history").click();
   await expect(page.locator("#more-history")).toHaveCount(0);
   await expect(page.locator(".history-item")).toHaveCount(420);
+  const requests = await page.evaluate(() =>
+    window.calls.filter((call) => call.type.endsWith("/history")),
+  );
+  expect(requests.map((call) => call.limit)).toEqual([200, 200, 200]);
+  expect(requests.map((call) => call.before)).toEqual([
+    undefined,
+    "199",
+    "399",
+  ]);
 });
 
 test("server validation remains visible in the relevant section", async ({
@@ -290,6 +300,17 @@ test("keyboard Details loads the retained history", async ({ page }) => {
   await expect(page.locator(".detail-dialog")).toContainText(
     "Known historical alert",
   );
+  expect(
+    await page.evaluate(() =>
+      window.calls.filter((call) => call.type.endsWith("/history")),
+    ),
+  ).toEqual([
+    {
+      type: "conditional_notifications/history",
+      notification_id: "one",
+      limit: 25,
+    },
+  ]);
 });
 
 test("history arriving asynchronously keeps focus inside Details", async ({
@@ -329,6 +350,10 @@ test("a pending save cannot discard edits made after submitting", async ({
   });
   await page.locator("#save-editor").click();
   await expect(page.locator(".dialog")).toHaveAttribute("aria-busy", "true");
+  await page.evaluate(() => window.panel.setProperties({ narrow: true }));
+  await expect(page.locator(".dialog")).toHaveAttribute("aria-busy", "true");
+  await expect(page.locator(".editor-body")).toHaveJSProperty("inert", true);
+  await expect(page.locator("#cancel-editor")).toBeDisabled();
   await expect(
     page.locator('[data-path="title"]').click({ timeout: 300 }),
   ).rejects.toThrow();
@@ -349,6 +374,10 @@ test("a pending save cannot discard edits made after submitting", async ({
       () => window.calls.find((c) => c.type.endsWith("/update")).changes.title,
     ),
   ).toBe("Door");
+  await page.locator('[data-edit="one"]').click();
+  await expect(page.locator(".editor-body")).toHaveJSProperty("inert", false);
+  await page.locator('[data-path="title"]').fill("Another edit");
+  await expect(page.locator("#save-editor")).toBeEnabled();
 });
 
 test("repairing a malformed condition cannot crash or silently remove the guard", async ({
@@ -425,4 +454,258 @@ test("editing one selector row preserves the other legacy triggers and condition
   );
   expect(changes.triggers).toEqual([triggers[0], external, second]);
   expect(changes.conditions).toEqual([conditions[0], other]);
+});
+
+test("cleared editor fields are explicit, revision-checked removals", async ({
+  page,
+}) => {
+  const values = {
+    expires_at: "2099-01-01T10:12:00Z",
+    description: "Remove this",
+    cooldown: 30,
+    active_window: { start: "12:00", end: "16:00", weekdays: ["monday"] },
+    resolve_when: { type: "state", entity_id: "binary_sensor.door", to: "off" },
+  };
+  await boot(page, {
+    records: [record("one", { ...values, notify_on_expiry: true })],
+  });
+  await page.locator('[data-edit="one"]').click();
+  await page.evaluate(() => {
+    const get = (selector) => window.panel.shadowRoot.querySelector(selector);
+    for (const path of ["description", "expires_at"]) {
+      const field = get('[data-path="' + path + '"]');
+      field.value = "";
+      field.dispatchEvent(new Event("input"));
+    }
+    get('[data-native-duration-path="cooldown"]').dispatchEvent(
+      new CustomEvent("value-changed", { detail: { value: 0 } }),
+    );
+    get("#native-resolve-toggle").click();
+    get("#recurring-toggle").click();
+  });
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  const request = await page.evaluate(() =>
+    window.calls.find((c) => c.type.endsWith("/update")),
+  );
+  expect(await page.evaluate(() => window.unboundPickers)).toEqual([]);
+  expect(request.expected_revision).toBe(1);
+  for (const key of Object.keys(values))
+    expect(request.changes[key]).toBeNull();
+  expect(request.changes.notify_on_expiry).toBe(false);
+  expect(request.changes.enabled).toBeUndefined();
+});
+
+const success = { channel: "local", success: true };
+const failure = { channel: "notify.phone", success: false, error: "offline" };
+for (const [delivery, expected] of [
+  [[success], "Delivery succeeded."],
+  [[failure], "Delivery failed. notify.phone — offline"],
+  [
+    [success, failure],
+    "1 of 2 delivery channels succeeded. notify.phone — offline",
+  ],
+  [[], "Test returned no delivery results."],
+]) {
+  test("Test feedback shows " + expected, async ({ page }) => {
+    await boot(page, {
+      records: [record()],
+      testResult: { sample: true, delivery },
+    });
+    await page.locator('.card [data-action="test"]').click();
+    await expect(page.locator(".toast")).toContainText(expected);
+    if (delivery.length)
+      await expect(page.locator(".toast")).toContainText("sample data");
+  });
+}
+
+test("each watch has one management tab and only valid actions", async ({
+  page,
+}) => {
+  const failed = {
+    ...record("error"),
+    status: "error",
+    enabled: false,
+    last_ignored_reason: "Restore access",
+  };
+  const done = {
+    ...record("done", { repeat_policy: "once" }),
+    status: "resolved",
+    enabled: false,
+    notification_count: 1,
+  };
+  const expired = { ...record("old"), status: "expired", enabled: false };
+  const paused = { ...record("rest"), status: "paused", paused: true };
+  const shared = { ...record("shared"), owner_id: null, can_manage: false };
+  await boot(page, {
+    records: [failed, done, expired, paused, shared],
+    admin: false,
+  });
+  await expect(page.locator(".card")).toHaveCount(1);
+  await expect(page.locator(".card")).toContainText("Shared · read only");
+  await expect(page.locator(".card [data-action]")).toHaveCount(1);
+  await expect(page.locator('[data-action="duplicate"]')).toBeVisible();
+  await expect(page.locator("[data-edit]")).toHaveCount(0);
+  await page.locator('[data-details="shared"]').click();
+  await expect(page.locator(".detail-dialog")).toContainText(
+    "Shared · read only",
+  );
+  await expect(
+    page.locator("#detail-edit, #detail-rearm, .detail-dialog [data-action]"),
+  ).toHaveCount(0);
+  await page.locator("#close-details").click();
+  await page.locator('[data-tab="paused"]').click();
+  await expect(page.locator('[data-tab="paused"]')).toContainText("Inactive");
+  await expect(page.locator(".card")).toHaveCount(3);
+  await expect(
+    page.locator('[data-id="rest"][data-action="resume"]'),
+  ).toBeVisible();
+  await expect(page.locator('[data-details-card="error"]')).toContainText(
+    "Restore access",
+  );
+  await page.locator('[data-id="error"][data-action="enable"]').click();
+  await expect(
+    page.locator('[data-id="done"][data-action="enable"]'),
+  ).toHaveCount(0);
+  await page.locator('[data-details="done"]').click();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("#detail-rearm").click();
+  await page.locator("#close-details").click();
+  expect(
+    await page.evaluate(() =>
+      window.calls.filter((c) => c.action).map((c) => c.action),
+    ),
+  ).toEqual(["enable", "rearm"]);
+  await page.locator('[data-tab="expired"]').click();
+  await expect(page.locator(".card")).toHaveCount(1);
+  await expect(
+    page.locator('[data-action="enable"], [data-action="pause"]'),
+  ).toHaveCount(0);
+  await page.locator('[data-details="old"]').click();
+  await expect(page.locator("#detail-rearm")).toHaveCount(0);
+});
+
+test("card and details use the same all-within description", async ({
+  page,
+}) => {
+  const triggers = ["a", "b"].map((name) => ({
+    type: "state",
+    entity_id: "binary_sensor." + name,
+    to: "on",
+  }));
+  await boot(page, {
+    records: [
+      record("one", { triggers, match: "all_within", match_window: 30 }),
+    ],
+  });
+  const summary = await page.locator(".card h3+p").textContent();
+  expect(summary).toMatch(/All configured triggers within 30.*a.*and.*b/i);
+  await page.locator('[data-details="one"]').click();
+  await expect(page.locator(".detail-dialog")).toContainText(summary);
+});
+
+test("a service-only default warns an ordinary owner before saving", async ({
+  page,
+}) => {
+  await boot(page, {
+    records: [{ ...record(), owner_id: "user" }],
+    admin: false,
+    deliveryDefaults: {
+      persistent_notification: false,
+      notify_services: ["mobile_app_phone"],
+    },
+  });
+  await page.locator('[data-edit="one"]').click();
+  await expect(page.locator(".preview")).toContainText(
+    "No usable delivery target",
+  );
+  await page.locator('[data-path="delivery.use_defaults"]').uncheck();
+  await page.locator('[data-path="delivery.persistent_notification"]').check();
+  await expect(page.locator(".preview")).toContainText("Home Assistant");
+  await expect(page.locator(".preview")).not.toContainText(
+    "No usable delivery target",
+  );
+});
+
+test("malformed delivery values stay visible and require review before recovery", async ({
+  page,
+}) => {
+  await boot(page, {
+    quarantined: [
+      {
+        id: "broken",
+        name: "Broken watch",
+        reason: "Invalid destination",
+        definition: definition({
+          delivery: { use_defaults: false, notify_entities: "notify.phone" },
+        }),
+      },
+    ],
+  });
+  await page.getByText("1 notification(s) need repair").click();
+  await page.getByRole("button", { name: "Inspect and repair" }).click();
+  await expect(page.locator(".delivery-repair pre")).toContainText(
+    "notify.phone",
+  );
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".editor-error-summary")).toContainText(
+    "Review the corrected delivery",
+  );
+  expect(
+    await page.evaluate(() =>
+      window.calls.some((c) => c.type.endsWith("/recover")),
+    ),
+  ).toBe(false);
+  await page.locator("#review-delivery").check();
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  const saved = await page.evaluate(() =>
+    window.calls.find((c) => c.type.endsWith("/recover")),
+  );
+  expect(saved.definition.delivery.notify_entities).toEqual(["notify.phone"]);
+});
+
+test("live History gets only changes and forgets cleared rows", async ({
+  page,
+}) => {
+  const row = {
+    id: "first",
+    notification_id: "one",
+    event: "matched",
+    summary: "Initial",
+    timestamp: "2026-10-01T00:00:00Z",
+  };
+  await boot(page, { records: [record()], history: [row] });
+  await page.locator('[data-tab="history"]').click();
+  await expect(page.locator(".history-item")).toHaveCount(1);
+  await page.evaluate(
+    ({ row, record }) => {
+      window.historyRows.unshift({
+        ...row,
+        id: "latest",
+        summary: "Most recent",
+      });
+      window.pushUpdate({ event: "triggered", record });
+    },
+    { row, record: record() },
+  );
+  await expect(page.locator(".history-item")).toHaveCount(2);
+  expect(
+    await page.evaluate(
+      () =>
+        window.calls.filter((c) => c.type.endsWith("/history")).at(-1).since,
+    ),
+  ).toBe("first");
+  await page.evaluate(() => {
+    window.historyRows.length = 0;
+    window.pushUpdate({ event: "history_cleared" });
+  });
+  await expect(page.locator(".history-item")).toHaveCount(0);
+  await expect(page.locator(".skeleton")).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      () =>
+        window.calls.filter((c) => c.type.endsWith("/history")).at(-1).since,
+    ),
+  ).toBeUndefined();
 });

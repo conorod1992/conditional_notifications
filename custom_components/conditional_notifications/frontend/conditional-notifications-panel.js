@@ -89,26 +89,41 @@ class ConditionalNotificationsPanel extends HTMLElement {
     const pendingKey = `${id}:${action}`;
     if (this.pendingActions.has(pendingKey)) return;
     this.pendingActions.add(pendingKey);
+    const caller = this.hass.user?.id;
     try {
       const result = await this.hass.callWS({
         type: `${WS}/action`,
         notification_id: id,
         action,
       });
+      if (caller !== this.hass?.user?.id) return;
       this.showToast(
         action === "test"
-          ? "Test notification sent"
+          ? this.testDeliveryMessage(result)
           : action === "duplicate"
             ? "Notification duplicated"
             : `${action[0].toUpperCase()}${action.slice(1)} complete`,
       );
       if (result?.deleted && this.editor?.id === id) this.closeEditor(true);
-      await this.refresh();
+      await this.refresh(true);
     } catch (error) {
-      this.showToast(error.message || String(error));
+      if (caller === this.hass?.user?.id)
+        this.showToast(error.message || String(error));
     } finally {
       this.pendingActions.delete(pendingKey);
     }
+  }
+
+  testDeliveryMessage(result) {
+    const rows = Array.isArray(result?.delivery) ? result.delivery : [];
+    if (!rows.length) return "Test returned no delivery results.";
+    const failed = rows.find((row) => row?.success !== true);
+    const source = result.sample ? "Test with sample data" : "Test";
+    const summary = this.deliverySummary(rows);
+    const detail = failed
+      ? ` ${failed.channel || "Channel"} — ${failed.error || "Delivery failed"}`
+      : "";
+    return `${source}. ${summary}${detail}`;
   }
 
   newDefinition(record) {
@@ -150,8 +165,44 @@ class ConditionalNotificationsPanel extends HTMLElement {
       object(value) ? value : { type: "state", entity_id: "", to: "" },
     );
     if (!definition.triggers.length) definition.triggers = defaults.triggers;
+    for (const trigger of [...definition.triggers, definition.resolve_when]) {
+      if (trigger?.type === "named" && typeof trigger.trigger_id !== "string")
+        trigger.trigger_id = "";
+    }
     if (!object(definition.delivery))
       definition.delivery = { use_defaults: false };
+    const delivery = definition.delivery;
+    for (const key of [
+      "notify_entities",
+      "notify_services",
+      "assist_satellites",
+    ]) {
+      if (!Object.hasOwn(delivery, key)) continue;
+      const items = Array.isArray(delivery[key])
+        ? delivery[key]
+        : [delivery[key]];
+      delivery[key] = items.map((item) =>
+        typeof item === "string" ? item : "",
+      );
+    }
+    if (Object.hasOwn(delivery, "companion")) {
+      if (!object(delivery.companion)) delivery.companion = {};
+      const options = delivery.companion;
+      if (options.url !== undefined && typeof options.url !== "string")
+        options.url = "";
+      if (Object.hasOwn(options, "actions")) {
+        const actions = Array.isArray(options.actions)
+          ? options.actions
+          : [options.actions];
+        options.actions = actions.map((item) => {
+          if (!object(item)) return { title: "", action: "" };
+          for (const field of ["title", "action", "uri"])
+            if (item[field] !== undefined && typeof item[field] !== "string")
+              item[field] = "";
+          return item;
+        });
+      }
+    }
     for (const field of ["name", "title", "message"]) {
       if (typeof definition[field] !== "string") definition[field] = "";
     }
@@ -179,6 +230,18 @@ class ConditionalNotificationsPanel extends HTMLElement {
       original: record,
       recovering: Boolean(record?.quarantined),
     };
+    if (
+      this.editor.recovering &&
+      record.definition?.delivery !== undefined &&
+      JSON.stringify(record.definition.delivery) !==
+        JSON.stringify(this.editor.definition.delivery)
+    ) {
+      this.editor.repairDelivery = JSON.stringify(
+        record.definition.delivery,
+        null,
+        2,
+      );
+    }
     this.editorScrollTop = 0;
     this.advancedOpen = false;
     this.dirty = false;
@@ -318,6 +381,8 @@ class ConditionalNotificationsPanel extends HTMLElement {
     else object[field] = value;
     if (field === "repeat_policy" && value === "limited")
       this.editor.definition.max_notifications ??= 3;
+    if (field === "expires_at" && !value)
+      this.editor.definition.notify_on_expiry = false;
     if (target.localName === "ha-entity-picker")
       target.dataset.value = value ?? "";
     this.markDirty();
@@ -642,6 +707,16 @@ class ConditionalNotificationsPanel extends HTMLElement {
           : "Outside active period";
     return `<article class="card" tabindex="0" data-open="${record.id}"><div class="card-top"><div class="status-icon ${record.status}">●</div><div class="grow"><h3>${esc(record.name)}</h3><p>${esc(trigger)}</p></div><span class="badge">${esc(record.status)}</span></div><div class="meta"><span>🔔 ${record.notification_count} sent${record.remaining_notifications !== null ? ` · ${record.remaining_notifications} remaining` : ""}</span><span>◷ ${esc(ready)}</span>${record.definition.expires_at ? `<span>⌛ ${fmt(record.definition.expires_at)}</span>` : ""}</div><div class="quick"><button data-action="${record.paused ? "resume" : "pause"}" data-id="${record.id}">${record.paused ? "Resume" : "Pause"}</button><button data-action="test" data-id="${record.id}">Test</button><button data-action="duplicate" data-id="${record.id}">Duplicate</button><button data-edit="${record.id}">Edit</button><button class="danger" data-action="delete" data-id="${record.id}">Delete</button></div></article>`;
   }
+  managementTab(record) {
+    if (record.status === "expired") return "expired";
+    if (
+      record.paused ||
+      !record.enabled ||
+      ["disabled", "error", "resolved"].includes(record.status)
+    )
+      return "paused";
+    return "active";
+  }
   filtered() {
     let items = this.records;
     if (this.search) {
@@ -652,15 +727,9 @@ class ConditionalNotificationsPanel extends HTMLElement {
           .includes(q),
       );
     }
-    if (this.tab === "active")
-      return items.filter(
-        (r) => !r.paused && r.status !== "expired" && r.enabled,
-      );
-    if (this.tab === "paused")
-      return items.filter((r) => r.paused || r.status === "disabled");
-    if (this.tab === "expired")
-      return items.filter((r) => r.status === "expired");
-    return items;
+    return this.tab === "history"
+      ? items
+      : items.filter((record) => this.managementTab(record) === this.tab);
   }
   renderHistory() {
     const entries = this.history.filter(
@@ -703,19 +772,19 @@ class ConditionalNotificationsPanel extends HTMLElement {
     if (!this.shadowRoot) return;
     this.captureEditorState();
     const counts = {
-      active: this.records.filter(
-        (r) => !r.paused && r.enabled && r.status !== "expired",
-      ).length,
-      paused: this.records.filter((r) => r.paused || r.status === "disabled")
-        .length,
-      history: this.history.length,
-      expired: this.records.filter((r) => r.status === "expired").length,
+      active: 0,
+      paused: 0,
+      history: this.historyTotal ?? this.history.length,
+      expired: 0,
     };
+    for (const record of this.records) counts[this.managementTab(record)]++;
     const items = this.filtered();
-    this.shadowRoot.innerHTML = `${this.styles()}<main class="page"><div class="hero"><div><h1>Conditional Notifications</h1><p>Notify me when something happens.</p></div><button class="primary" id="create">+ Create notification</button></div><div class="toolbar"><div class="search"><input id="search" aria-label="Search conditional notifications" placeholder="Search names, entities, or descriptions" value="${esc(this.search)}"></div></div><nav class="tabs" aria-label="Notification views">${["active", "paused", "history", "expired"].map((t) => `<button class="tab ${this.tab === t ? "active" : ""}" data-tab="${t}">${t[0].toUpperCase() + t.slice(1)} <span class="count">${counts[t]}</span></button>`).join("")}</nav><section class="content">${this.loading ? `<div class="cards"><div class="skeleton"></div><div class="skeleton"></div></div>` : this.tab === "history" ? this.renderHistory() : items.length ? `<div class="cards">${items.map((r) => this.renderCard(r)).join("")}</div>` : this.empty(this.tab === "active" ? "Nothing is watching yet" : `No ${this.tab} notifications`, this.tab === "active" ? "Create a one-time or repeating watch in a few selections." : "Items will appear here when their status changes.")}</section></main>${this.renderEditor()}${this.toast ? `<div class="toast" role="status">${esc(this.toast)}</div>` : ""}`;
+    this.shadowRoot.innerHTML = `${this.styles()}<main class="page"><div class="hero"><div><h1>Conditional Notifications</h1><p>Notify me when something happens.</p></div><button class="primary" id="create">+ Create notification</button></div><div class="toolbar"><div class="search"><input id="search" aria-label="Search conditional notifications" placeholder="Search names, entities, or descriptions" value="${esc(this.search)}"></div></div><nav class="tabs" aria-label="Notification views">${["active", "paused", "history", "expired"].map((t) => `<button class="tab ${this.tab === t ? "active" : ""}" data-tab="${t}">${t === "paused" ? "Inactive" : t[0].toUpperCase() + t.slice(1)} <span class="count">${counts[t]}</span></button>`).join("")}</nav><section class="content">${this.loading ? `<div class="cards"><div class="skeleton"></div><div class="skeleton"></div></div>` : this.tab === "history" ? this.renderHistory() : items.length ? `<div class="cards">${items.map((r) => this.renderCard(r)).join("")}</div>` : this.empty(this.tab === "active" ? "Nothing is watching yet" : `No ${this.tab === "paused" ? "inactive" : this.tab} notifications`, this.tab === "active" ? "Create a one-time or repeating watch in a few selections." : "Items will appear here when their status changes.")}</section></main>${this.renderEditor()}${this.toast ? `<div class="toast" role="status">${esc(this.toast)}</div>` : ""}`;
+    // Give fallback pickers their HA context before the native editor can
+    // detach them. Their first asynchronous render still needs hass.localize.
+    this.bindHass();
     this.hydrateEditor();
     this.bind();
-    this.bindHass();
     this.restoreEditorState();
     if (searchSelection) {
       const input = this.shadowRoot.querySelector("#search");
@@ -767,6 +836,14 @@ class ConditionalNotificationsPanel extends HTMLElement {
       }, 150);
     });
     root.querySelector("#more-history")?.addEventListener("click", () => {
+      if (
+        this.historyCursor &&
+        (this.search ||
+          this.history.length <= (this.historyVisibleCount || 200))
+      ) {
+        void this.ensureHistoryLoaded(true, this.historyCursor);
+        return;
+      }
       this.historyVisibleCount = (this.historyVisibleCount || 200) + 200;
       this.render();
     });

@@ -84,6 +84,7 @@ test("detail view surfaces ignored reason, delivery error, history, and re-arm",
     last_delivery:[{channel:"notify.phone",success:false,error:"device unavailable"}],
   });
   const context = {
+    __proto__: panel,
     detailId:"abc",
     records:[current],
     history:[{notification_id:"abc",timestamp:"2026-08-27T11:30:00Z",event:"delivery_failed",summary:"Delivery failed",details:{channel:"notify.phone"}}],
@@ -127,8 +128,7 @@ test("resolution duration control is added for state-based resolution", () => {
 });
 
 test("cards advertise an explicit details action and no longer open the editor directly", () => {
-  const context = {triggerSummary:panel.triggerSummary,eligibilitySummary:panel.eligibilitySummary};
-  const markup = panel.renderCard.call(context, record());
+  const markup = panel.renderCard(record());
   assert.match(markup,/data-details="abc"/);
   assert.match(markup,/data-details-card="abc"/);
   assert.doesNotMatch(markup,/data-open=/);

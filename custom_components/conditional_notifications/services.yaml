@@ -99,5 +99,10 @@ clear_history:
   fields:
     notification_id:
       name: Notification reference
-      description: Optional for administrators; normal users must select one of their records.
+      description: Optional for administrators. Other users must select one of their records.
       selector: {text: {}}
+    clear_snapshots:
+      name: Clear last trigger and delivery data
+      description: Also remove saved event data and provider results without changing notification progress.
+      default: false
+      selector: {boolean: {}}
