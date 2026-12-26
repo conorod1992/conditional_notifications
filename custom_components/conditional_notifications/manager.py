@@ -516,6 +516,29 @@ class NotificationManager:
             self._runtimes[record.id] = runtime
         return runtime
 
+    async def _async_save_published(self) -> asyncio.CancelledError | None:
+        """Defer caller cancellation until a published mutation is operational.
+
+        Once the live record has changed, HA may already have written it. The
+        caller still needs to leave the mutation lock, install the timers or
+        complete deletion, and notify subscribers before propagating cancellation.
+        """
+        try:
+            await self.store.async_save()
+        except asyncio.CancelledError as err:
+            if self._is_shutting_down():
+                raise
+            return err
+        return None
+
+    def _change_result(
+        self, event: str, record: NotificationRecord, cancelled: asyncio.CancelledError | None
+    ) -> dict[str, Any]:
+        self._event(event, record)
+        if cancelled is not None:
+            raise cancelled
+        return record.public_dict(dt_util.now())
+
     async def _async_finish_change(
         self,
         record: NotificationRecord,
@@ -556,7 +579,7 @@ class NotificationManager:
             self._runtimes[record.id] = runtime
         self.store.records[record.id] = record
         self._add_history(record, "created", "Conditional notification created")
-        await self.store.async_save()
+        cancelled = await self._async_save_published()
         try:
             await self._async_finish_change(record, runtime, allow_current=True)
         except Exception:
@@ -570,8 +593,7 @@ class NotificationManager:
             ]
             await self.store.async_save()
             raise
-        self._event("created", record)
-        return record.public_dict(dt_util.now())
+        return self._change_result("created", record, cancelled)
 
     async def async_update(
         self,
@@ -658,12 +680,11 @@ class NotificationManager:
                 else "Definition updated",
                 {"runtime_reset": semantic_change},
             )
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
         if abandoned_active_occurrence:
             async_clear(self.hass, record.id)
         await self._async_finish_change(record, runtime)
-        self._event("updated", record)
-        return record.public_dict(dt_util.now())
+        return self._change_result("updated", record, cancelled)
 
     async def async_duplicate(
         self, record: NotificationRecord, owner_id: str | None, name: str | None = None
@@ -684,7 +705,7 @@ class NotificationManager:
             self.store.records.pop(record.id, None)
             delivery_tasks = self._clear_delivery_state(record.id)
             self._add_history(record, "deleted", "Conditional notification deleted")
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
         for task in delivery_tasks:
             task.cancel()
         async_clear(self.hass, record.id)
@@ -692,6 +713,8 @@ class NotificationManager:
             f"{DOMAIN}_deleted", {"notification_id": record.id, "name": record.name}
         )
         self._broadcast("deleted", record, record.id)
+        if cancelled is not None:
+            raise cancelled
         return {"id": record.id, "deleted": True}
 
     async def async_set_paused(self, record: NotificationRecord, paused: bool) -> dict[str, Any]:
@@ -707,10 +730,9 @@ class NotificationManager:
             runtime = await self._async_replace_record(record, candidate)
             event = "paused" if paused else "resumed"
             self._add_history(record, event, f"Conditional notification {event}")
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
         await self._async_finish_change(record, runtime)
-        self._event(event, record)
-        return record.public_dict(dt_util.now())
+        return self._change_result(event, record, cancelled)
 
     async def async_set_enabled(self, record: NotificationRecord, enabled: bool) -> dict[str, Any]:
         async with self._lock(record.id):
@@ -726,10 +748,9 @@ class NotificationManager:
             )
             runtime = await self._async_replace_record(record, candidate)
             self._add_history(record, "updated", "Enabled" if enabled else "Disabled")
-            await self.store.async_save()
+            cancelled = await self._async_save_published()
         await self._async_finish_change(record, runtime)
-        self._event("updated", record)
-        return record.public_dict(dt_util.now())
+        return self._change_result("updated", record, cancelled)
 
     def _seed_current_duration(
         self,

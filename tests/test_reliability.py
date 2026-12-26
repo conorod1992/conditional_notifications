@@ -1707,3 +1707,97 @@ async def test_failed_activation_restores_the_original_repair_and_reason(manager
     assert not data["records"]
     assert data["invalid_records"] == [broken]
     assert data["invalid_reasons"] == {record.id: "Invalid triggers"}
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "pause", "disable", "rearm"])
+async def test_cancel_after_publish_keeps_start_and_expiry_timers(manager, monkeypatch, operation):
+    timers = []
+
+    def schedule(_hass, _delay, callback):
+        timers.append(callback)
+        return lambda: timers.remove(callback)
+
+    monkeypatch.setattr(core, "async_call_later", schedule)
+    now = dt_util.now()
+    schedule_fields = {
+        "available_from": (now + timedelta(hours=1)).isoformat(),
+        "expires_at": (now + timedelta(hours=2)).isoformat(),
+    }
+    if operation == "create":
+        change = create(manager, **schedule_fields)
+    else:
+        record = await create(manager, **schedule_fields)
+        assert len(timers) == 2
+        if operation == "update":
+            change = manager.async_update(record, {"title": "Changed"})
+        elif operation == "pause":
+            change = manager.async_set_paused(record, True)
+        elif operation == "disable":
+            change = manager.async_set_enabled(record, False)
+        else:
+            change = manager.async_rearm(record)
+
+    written = asyncio.Event()
+    save = manager.store.async_save
+
+    async def hold_after_write():
+        result = await save()
+        if not written.is_set():
+            written.set()
+            await asyncio.Event().wait()
+        return result
+
+    monkeypatch.setattr(manager.store, "async_save", hold_after_write)
+    task = asyncio.create_task(change)
+    await asyncio.wait_for(written.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    await manager.hass.async_block_till_done()
+    (stored,) = on_disk(manager)
+    assert len(timers) == (1 if operation in {"pause", "disable"} else 2)
+    assert manager._runtimes[stored["id"]].revision == stored["revision"]
+    monkeypatch.setattr(dt_util, "now", lambda: now + timedelta(hours=3))
+    timers[0](dt_util.now())
+    await manager.hass.async_block_till_done()
+    assert on_disk(manager)[0]["status"] == "expired"
+    assert not timers
+    core.async_deliver.assert_not_awaited()
+
+
+async def test_cancelled_deletion_still_dismisses_and_broadcasts(manager, monkeypatch):
+    record = await create(manager)
+    clear = Mock()
+    monkeypatch.setattr(core, "async_clear", clear)
+    events = []
+    manager.subscribe(events.append)
+    save = manager.store.async_save
+
+    async def cancel_after_write():
+        await save()
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager.store, "async_save", cancel_after_write)
+        with pytest.raises(asyncio.CancelledError):
+            await manager.async_delete(record)
+    assert not on_disk(manager)
+    clear.assert_called_once_with(manager.hass, record.id)
+    assert events[-1]["event"] == "deleted"
+
+
+async def test_cancelled_waiting_writer_cannot_leave_a_published_watch_unsaved(manager):
+    record = await create(manager)
+    # Simulate another watch holding HA's store lock while the edit is published.
+    async with manager.store._store._write_lock:
+        task = asyncio.create_task(manager.async_update(record, {"title": "After"}))
+        for _ in range(10):
+            if record.definition["title"] == "After":
+                break
+            await asyncio.sleep(0)
+        assert record.definition["title"] == "After"
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    assert on_disk(manager)[0]["definition"]["title"] == "After"

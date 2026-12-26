@@ -33,22 +33,24 @@ class _VersionedStore(Store[dict[str, Any]]):
 
     _write_failed: bool | None = None
 
-    @property
-    def saved(self) -> bool:
-        """A read-only or deferred shutdown write cannot confirm a reservation."""
-        return (
-            self._write_failed is False
-            and not self._read_only
-            and self.hass.state is not CoreState.stopping
-        )
+    async def async_save_confirmed(self, data: dict[str, Any]) -> bool:
+        """Complete a queued or running write before propagating cancellation."""
 
-    async def _async_write_data(self, data: dict[str, Any]) -> None:
-        # Cancelling an await does not stop the executor's atomic rename.
-        # Keep HA's write lock until it finishes, even during unload, so a
-        # cancelled reservation cannot overwrite a subsequent rollback.
-        write = self.hass.async_create_task(self._async_write_checked(data), eager_start=True)
+        async def save() -> bool:
+            await self.async_save(data)
+            # Read the outcome in this task, before another write can finish.
+            return (
+                self._write_failed is False
+                and not self._read_only
+                and self.hass.state is not CoreState.stopping
+            )
+
+        # Cancelling while waiting for HA's lock can abandon a queued snapshot.
+        # Once the executor starts, cancellation cannot stop the atomic rename.
+        # Shield both stages so a later rollback is always written last.
+        write = self.hass.async_create_task(save(), eager_start=True)
         try:
-            await asyncio.shield(write)
+            return await asyncio.shield(write)
         except asyncio.CancelledError:
             # A caller cancellation and entry unload can both cancel this task.
             draining = asyncio.gather(write, return_exceptions=True)
@@ -59,7 +61,7 @@ class _VersionedStore(Store[dict[str, Any]]):
                     continue
             raise
 
-    async def _async_write_checked(self, data: dict[str, Any]) -> None:
+    async def _async_write_data(self, data: dict[str, Any]) -> None:
         # HA's Store coalesces snapshots and catches serialization and disk
         # errors around this hook. Leave its lock and atomic writes intact.
         try:
@@ -204,15 +206,16 @@ class NotificationStore:
 
     async def async_save(self) -> bool:
         """Report whether a subsequent provider call has a durable reservation."""
-        await self._store.async_save(
-            {
-                "records": [record.storage_snapshot() for record in self.records.values()],
-                "invalid_records": list(self.invalid_records),
-                "invalid_reasons": dict(self.invalid_reasons),
-                "history": [item.as_dict() for item in self.history],
-            }
-        )
-        return not isinstance(self._store, _VersionedStore) or self._store.saved
+        data = {
+            "records": [record.storage_snapshot() for record in self.records.values()],
+            "invalid_records": list(self.invalid_records),
+            "invalid_reasons": dict(self.invalid_reasons),
+            "history": [item.as_dict() for item in self.history],
+        }
+        if isinstance(self._store, _VersionedStore):
+            return await self._store.async_save_confirmed(data)
+        await self._store.async_save(data)
+        return True
 
     def add_history(self, item: HistoryItem, *, days: int, maximum: int) -> None:
         self.history.append(item)
