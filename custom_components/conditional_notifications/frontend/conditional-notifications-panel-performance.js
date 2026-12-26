@@ -205,6 +205,15 @@ class ConditionalNotificationsPanel extends BasePanel {
         this.loading = false;
         this.loadError = "";
         this.render();
+        // Detaching clears the caches but keeps the selected tab or watch.
+        // Restore only the visible view once the new list is authoritative.
+        if (this.tab === "history") void this.ensureHistoryLoaded();
+        if (
+          this.detailId &&
+          this.detailHistoryId !== this.detailId &&
+          this.records.some((record) => record.id === this.detailId)
+        )
+          void this.loadDetailHistory(this.detailId);
         void this.loadPanelMetadata?.();
       } catch (error) {
         if (this.loadGeneration !== generation) return;
@@ -279,7 +288,12 @@ class ConditionalNotificationsPanel extends BasePanel {
       if (force && !before) this.historyDirty = true;
       return this.historyPromise;
     }
-    if (!force && this.historyLoaded && !this.historyDirty)
+    if (
+      !force &&
+      this.historyLoaded &&
+      !this.historyDirty &&
+      !this.historyLoadError
+    )
       return Promise.resolve(this.history);
     this.historyDirty = false;
     const request = historyRequest(this, before);

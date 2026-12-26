@@ -845,3 +845,42 @@ test("editing a title keeps the working targets of an old mixed service list", a
   expect(changes.title).toBe("Updated");
   expect(changes.delivery).toEqual(delivery);
 });
+
+for (const view of ["history", "details"]) {
+  test(`reattaching the panel restores the open ${view} view`, async ({
+    page,
+  }) => {
+    const row = {
+      id: "original",
+      notification_id: "one",
+      timestamp: "2026-10-01T10:00:00Z",
+      event: "matched",
+      summary: "First visit",
+    };
+    await boot(page, { records: [record()], history: [row] });
+    const details = view === "details";
+    await page
+      .locator(details ? '[data-details="one"]' : '[data-tab="history"]')
+      .click();
+    const entries = page.locator(
+      details ? ".detail-history-item" : ".history-item",
+    );
+    await expect(entries).toContainText("First visit");
+    await page.evaluate((row) => {
+      window.panel.remove();
+      window.historyRows.splice(0, 1, {
+        ...row,
+        id: "latest",
+        summary: "While away",
+      });
+      document.body.append(window.panel);
+    }, row);
+    await expect(entries).toContainText("While away");
+    const requests = await page.evaluate(() =>
+      window.calls.filter((c) => c.type.endsWith("/history")),
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1].notification_id).toBe(details ? "one" : undefined);
+    expect(requests[1].since).toBeUndefined();
+  });
+}
