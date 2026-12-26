@@ -1373,3 +1373,100 @@ async def test_cancelled_reservation_cannot_overwrite_its_rollback(manager, monk
     await asyncio.wait_for(finished.wait(), 3)
     core.async_deliver.assert_not_awaited()
     assert record.notification_count == on_disk(manager)[0]["notification_count"] == 0
+
+
+def revoke_observation(owner):
+    owner.permissions.access_all_entities = lambda _: False
+    owner.permissions.check_entity = lambda *_: False
+
+
+async def test_expiry_after_owner_loses_entity_access(manager):
+    owner = ordinary_user(manager)
+    record = await create(
+        manager,
+        "owner",
+        triggers=[DOOR],
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+    )
+    revoke_observation(owner)
+    await manager._async_expire(record.id, record.revision)
+    core.async_deliver.assert_not_awaited()
+    assert record.status == "error" and not record.enabled
+    assert record.id not in manager._runtimes
+    assert on_disk(manager)[0]["status"] == "error"
+
+
+@pytest.mark.parametrize("phase", ["render", "stopped", "failed", "delivered"])
+async def test_access_change_while_sending_preserves_only_sent_slots(manager, monkeypatch, phase):
+    owner = ordinary_user(manager)
+    record = await create(
+        manager, "owner", triggers=[DOOR], repeat_policy="limited", max_notifications=2
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        started.set()
+        await release.wait()
+        if phase in {"render", "stopped"}:
+            return "Title"
+        return OK if phase == "delivered" else [{"channel": "stub", "success": False}]
+
+    if phase in {"render", "stopped"}:
+        monkeypatch.setattr(core, "async_render", hold)
+    else:
+        core.async_deliver.side_effect = hold
+    task = asyncio.create_task(manager.async_trigger_now(record))
+    await asyncio.wait_for(started.wait(), 3)
+    revoke_observation(owner)
+    try:
+        if phase != "render":
+            with pytest.raises(DefinitionError):
+                await manager.async_test(record)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 3)
+    if phase in {"render", "stopped"}:
+        core.async_deliver.assert_not_awaited()
+    assert record.status == "error" and not record.enabled
+    assert (
+        record.notification_count
+        == on_disk(manager)[0]["notification_count"]
+        == int(phase == "delivered")
+    )
+    assert not manager._delivery_store()
+    assert bool(record.last_accepted_at) == (phase == "delivered")
+    owner.permissions.access_all_entities = lambda _: True
+    owner.permissions.check_entity = lambda *_: True
+    await manager.async_set_enabled(record, True)
+    assert record.enabled and record.remaining() == (1 if phase == "delivered" else 2)
+
+
+@pytest.mark.parametrize("removed", [True, False])
+async def test_delivery_stops_if_owner_is_no_longer_active(manager, monkeypatch, removed):
+    owner = ordinary_user(manager)
+    record = await create(manager, "owner")
+    if removed:
+        manager.hass.auth.async_get_user.return_value = None
+    else:
+        owner.is_active = False
+        owner.is_admin = True
+    post = Mock()
+    monkeypatch.setattr(delivery.persistent_notification, "async_create", post)
+    send = AsyncMock()
+    monkeypatch.setattr(delivery, "_async_service_call", send)
+    results = await delivery.async_deliver(
+        manager.hass,
+        record,
+        "Alert",
+        "Activity",
+        {
+            "persistent_notification": True,
+            "notify_services": ["mobile_app_test"],
+            "notify_entities": ["notify.test"],
+        },
+    )
+    post.assert_not_called()
+    send.assert_not_awaited()
+    assert results and not any(item["success"] for item in results)

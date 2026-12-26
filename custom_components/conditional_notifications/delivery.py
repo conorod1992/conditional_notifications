@@ -118,12 +118,14 @@ async def _async_service_call(
 
 async def _delivery_identity(
     hass: HomeAssistant, record: NotificationRecord
-) -> tuple[Context | None, bool]:
+) -> tuple[Context | None, bool] | None:
     owner_id = getattr(record, "owner_id", None)
     if owner_id is None:
         return None, True
     user = await hass.auth.async_get_user(owner_id)
-    return Context(user_id=owner_id), bool(user and user.is_admin)
+    if user is None or not getattr(user, "is_active", True):
+        return None
+    return Context(user_id=owner_id), bool(user.is_admin)
 
 
 def _error_text(err: Exception) -> str:
@@ -143,7 +145,16 @@ async def async_deliver(
 ) -> list[dict[str, Any]]:
     """Deliver independently and concurrently across configured channels."""
     delivery = merge_delivery(defaults, record.definition.get("delivery", {}))
-    context, owner_is_admin = await _delivery_identity(hass, record)
+    identity = await _delivery_identity(hass, record)
+    if identity is None:
+        return [
+            {
+                "channel": "owner",
+                "success": False,
+                "error": "Notification owner is no longer active",
+            }
+        ]
+    context, owner_is_admin = identity
     entity_payload = {"title": title, "message": message}
     service_payload = _notify_payload(title, message, delivery)
     results: list[dict[str, Any]] = []

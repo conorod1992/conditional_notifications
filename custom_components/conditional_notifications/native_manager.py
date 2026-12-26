@@ -57,6 +57,8 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
 
     async def _async_authorize_occurrence(self, record: NotificationRecord, revision: int) -> bool:
         """Stop before recording data if an owner's observation rights changed."""
+        if not self._revision_live(record, revision):
+            return False
         try:
             await self._async_check_observation_access(record)
         except DefinitionError:

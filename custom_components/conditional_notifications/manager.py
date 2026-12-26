@@ -145,6 +145,10 @@ class NotificationManager:
             and record.revision == revision
         )
 
+    async def _async_authorize_occurrence(self, record: NotificationRecord, revision: int) -> bool:
+        """Check the live revision and let the owner-aware manager recheck access."""
+        return self._revision_live(record, revision)
+
     def _clear_delivery_state(self, record_id: str) -> list[asyncio.Task[Any]]:
         keys = [key for key in self._delivery_store() if key[0] == record_id]
         tasks: list[asyncio.Task[Any]] = []
@@ -1068,6 +1072,7 @@ class NotificationManager:
         group: DeliveryReservations | None = None
         sequence = 0
         delivered = False
+        interrupted = False
         results: list[dict[str, Any]] | None = None
         pending_resolution: dict[str, Any] | None = None
         try:
@@ -1167,12 +1172,15 @@ class NotificationManager:
                 message = await async_render(
                     self.hass, record.definition["message"], trigger, record
                 )
-                if not self._revision_live(record, revision):
+                if not await self._async_authorize_occurrence(record, revision):
                     return
+                # If an unexpected provider exception escapes, dispatch is uncertain.
+                interrupted = True
                 results = await async_deliver(
                     self.hass, record, title, message, self.options["delivery"]
                 )
                 delivered = any(r["success"] for r in results)
+                interrupted = False
                 event = "notification_sent" if delivered else "delivery_failed"
                 summary = (
                     "Notification delivery completed"
@@ -1228,33 +1236,56 @@ class NotificationManager:
                 else:
                     self._broadcast(event, latest, record_id)
         except asyncio.CancelledError as err:
-            # If settlement already started its save, nothing remains to undo.
-            # Cancellation during rendering is different from interruption after
-            # one or more channels have been dispatched.
-            if group is not None and sequence in group.pending:
-                async with self._lock(record_id):
-                    current = self.store.records.get(record_id)
-                    if current is not None and current.revision == revision:
-                        uncertain = isinstance(err, DeliveryInterrupted)
-                        group.settle(
-                            current, sequence, keep=delivered or uncertain, results=results
-                        )
-                        if uncertain:
-                            self._add_history(
-                                current,
-                                "delivery_interrupted",
-                                "Delivery interrupted after dispatch. The reserved occurrence was retained.",
-                            )
-                        elif delivered:
-                            self._add_history(
-                                current, "notification_sent", "Notification delivery completed"
-                            )
-                        await self.store.async_save()
+            interrupted = isinstance(err, DeliveryInterrupted)
             raise
         finally:
             if group is not None:
-                group.pending.pop(sequence, None)
-                self._release_reservations(delivery_key, group)
+                try:
+                    if sequence in group.pending:
+                        await self._async_finish_interrupted(
+                            record, delivery_key, group, sequence, delivered, interrupted, results
+                        )
+                finally:
+                    group.pending.pop(sequence, None)
+                    self._release_reservations(delivery_key, group)
+
+    async def _async_finish_interrupted(
+        self,
+        record: NotificationRecord,
+        key: tuple[str, int],
+        group: DeliveryReservations,
+        sequence: int,
+        delivered: bool,
+        interrupted: bool,
+        results: list[dict[str, Any]] | None,
+    ) -> None:
+        """Settle a cancellation or a permission stop without reviving the watch."""
+        async with self._lock(record.id):
+            if (
+                self.store.records.get(record.id) is not record
+                or self._delivery_store().get(key) is not group
+            ):
+                return
+            stopped = record.revision != key[1]
+            if stopped and record.status != "error":
+                return
+            group.settle(
+                record,
+                sequence,
+                keep=delivered or interrupted,
+                results=None if stopped else results,
+            )
+            if interrupted:
+                self._add_history(
+                    record,
+                    "delivery_interrupted",
+                    "Delivery interrupted after dispatch. The reserved occurrence was retained.",
+                )
+            elif delivered:
+                self._add_history(record, "notification_sent", "Notification delivery completed")
+            await self.store.async_save()
+            if stopped:
+                self._broadcast("error", record, record.id)
 
     def _resolution_is_transient(self, record: NotificationRecord) -> bool:
         return record.definition.get("resolve_when", {}).get("type") in {"event", "named"}
@@ -1299,7 +1330,10 @@ class NotificationManager:
                     record,
                 )
                 message = await async_render(self.hass, source, trigger, record)
-                if not self._revision_live(record, revision) or record.active_occurrence:
+                if (
+                    not await self._async_authorize_occurrence(record, revision)
+                    or record.active_occurrence
+                ):
                     return
                 results = await async_deliver(
                     self.hass,
@@ -1349,6 +1383,13 @@ class NotificationManager:
         record = self.store.records.get(record_id)
         if record is None or not self._revision_live(record, revision):
             return
+        if (
+            record.definition.get("notify_on_expiry")
+            and not record.qualifying_match_seen
+            and not record.expiry_handled()
+            and not await self._async_authorize_occurrence(record, revision)
+        ):
+            return
         should_notify = False
         async with self._lock(record_id):
             if (
@@ -1392,7 +1433,7 @@ class NotificationManager:
                     trigger,
                     record,
                 )
-                if not self._revision_live(record, revision):
+                if not await self._async_authorize_occurrence(record, revision):
                     return
                 results = await async_deliver(
                     self.hass, record, title, message, self.options["delivery"]
@@ -1436,6 +1477,10 @@ class NotificationManager:
         message = await async_render(self.hass, record.definition["message"], trigger, record)
         self._require_current_record(record)
         self._require_expected_revision(record, revision)
+        if not await self._async_authorize_occurrence(record, revision):
+            raise DefinitionError(
+                "owner_id", "owner no longer has permission to observe this definition"
+            )
         results = await async_deliver(
             self.hass,
             record,

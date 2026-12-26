@@ -634,7 +634,7 @@ Conditional Notifications uses Home Assistant's authenticated user identity.
 
 Normal users can manage their own conditional notifications. They can also view and duplicate shared system watches. Home Assistant administrators may manage all records.
 
-Observation permissions are checked at startup and again before accepting triggers, resolutions and tests. If the owner loses access, the watch stops with an error before recording the new event. It stays in **Inactive** across restarts and keeps its progress. Restore the required permissions and re-enable the watch to resume observation.
+Observation permissions are checked at startup, before accepting triggers, resolutions and tests, and before sending messages, including no-event expiry alerts. If the owner loses access, the watch stops with an error. It stays in **Inactive** across restarts and keeps its progress. A skipped send or a confirmed failure releases its slot. A send already accepted by a provider still counts. Restore the required permissions and re-enable the watch to resume observation.
 
 Browser and LLM requests use the authenticated Home Assistant user; they cannot simply provide a different owner ID.
 
