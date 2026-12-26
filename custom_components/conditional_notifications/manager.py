@@ -17,6 +17,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.template import Template, TemplateError
 from homeassistant.util import dt as dt_util
 
+from .async_utils import async_drain_on_cancel
 from .conditions import (
     async_evaluate_conditions,
     is_unknown_state,
@@ -243,8 +244,12 @@ class NotificationManager:
         listeners = set(self._subscribers)
         domain_data = self.hass.data.get(DOMAIN, {})
         listeners.update(domain_data.get("subscribers", ()))
-        for listener in list(listeners):
-            listener(payload)
+        for listener in listeners:
+            try:
+                listener(payload)
+            except Exception:
+                # A stale panel must not interrupt delivery or other subscribers.
+                _LOGGER.exception("Failed to notify a Conditional Notifications subscriber")
         async_dispatcher_send(self.hass, SIGNAL_CHANGED)
 
     def broadcast_reload(self) -> None:
@@ -526,14 +531,24 @@ class NotificationManager:
         _, cancelled = await self._async_save_transition()
         return cancelled
 
-    async def _async_save_transition(self) -> tuple[bool, asyncio.CancelledError | None]:
+    async def _async_save_transition(
+        self, *, resolution: NotificationRecord | None = None
+    ) -> tuple[bool, asyncio.CancelledError | None]:
         """Defer cancellation for local cleanup, never for a new provider send."""
         try:
-            return await self.store.async_save() is not False, None
+            saved = await self.store.async_save() is not False
         except asyncio.CancelledError as err:
             if self._is_shutting_down():
                 raise
             return False, err
+        if not saved and resolution is not None and resolution.definition.get("resolved_message"):
+            self._add_history(
+                resolution,
+                "delivery_failed",
+                "Resolution message skipped because the change could not be saved",
+                {"phase": "resolution"},
+            )
+        return saved, None
 
     def _change_result(
         self, event: str, record: NotificationRecord, cancelled: asyncio.CancelledError | None
@@ -1058,9 +1073,13 @@ class NotificationManager:
             )
         return context
 
-    async def _async_resolve_if_current(self, record: NotificationRecord) -> None:
+    async def _async_resolve_if_current(
+        self, record: NotificationRecord, *, allow_delivery: bool = True
+    ) -> None:
         if context := self._current_resolution_context(record):
-            await self._async_resolve(record.id, record.revision, context)
+            await self._async_resolve(
+                record.id, record.revision, context, allow_delivery=allow_delivery
+            )
 
     async def _async_match_current(self, record: NotificationRecord) -> None:
         for index, definition in enumerate(record.definition["triggers"]):
@@ -1206,8 +1225,10 @@ class NotificationManager:
                         record, "delivery_failed", summary, {"occurrence": occurrence}
                     )
                     # Replace any queued snapshot that included the failed reservation.
-                    await self.store.async_save()
+                    cancelled = await self._async_save_published()
                     self._broadcast("delivery_failed", record, record_id)
+                    if cancelled is not None:
+                        raise cancelled
                     return
             try:
                 title = await async_render(self.hass, record.definition["title"], trigger, record)
@@ -1255,51 +1276,76 @@ class NotificationManager:
                     "occurrence": occurrence,
                 }
             async with self._lock(record_id):
-                current = self.store.records.get(record_id)
-                if not current or current.revision != revision:
+                if self.store.records.get(record_id) is not record or record.revision != revision:
                     return
-                group.settle(current, sequence, keep=delivered, results=results)
+                group.settle(record, sequence, keep=delivered, results=results)
                 pending_resolution = self._release_reservations(delivery_key, group)
-                self._add_history(current, event, summary, details)
-                await self.store.async_save()
-            if delivered:
-                if pending_resolution is not None and self._can_apply_pending_resolution(
-                    current, pending_resolution
-                ):
-                    await self._async_resolve(record_id, revision, pending_resolution)
-                else:
-                    await self._async_resolve_if_current(current)
-            if self._is_shutting_down():
-                return
-            # Rebuilding an unchanged watch would cancel independent duration
-            # timers and partial matches already collected for the next cycle.
-            if (
-                not current.enabled
-                and current.revision == revision
-                and current.status == "disabled"
-                and delivery_key not in self._delivery_store()
-                and self.store.records.get(record_id) is current
-            ):
-                await self.async_rebuild(current)
-            latest = self.store.records.get(record_id)
-            if latest is current and latest.revision == revision:
-                if delivered:
-                    self._event("triggered", latest, trigger)
-                else:
-                    self._broadcast(event, latest, record_id)
+                self._add_history(record, event, summary, details)
+                resolution = self._apply_pending_resolution(record, pending_resolution)
+                saved, cancelled = await self._async_save_transition(
+                    resolution=record if resolution is not None else None
+                )
+            await self._async_finish_delivery(
+                record, revision, trigger, event, resolution, allow_delivery=saved
+            )
+            if cancelled is not None:
+                raise cancelled
         except asyncio.CancelledError as err:
             interrupted = isinstance(err, DeliveryInterrupted)
             raise
         finally:
-            if group is not None:
-                try:
-                    if sequence in group.pending:
-                        await self._async_finish_interrupted(
-                            record, delivery_key, group, sequence, delivered, interrupted, results
-                        )
-                finally:
-                    group.pending.pop(sequence, None)
-                    self._release_reservations(delivery_key, group)
+            if group is not None and sequence in group.pending:
+                # A second cancellation while waiting for the lock must not
+                # abandon an unsettled slot or erase its pending resolution.
+                cleanup = self.hass.async_create_task(
+                    self._async_finish_interrupted(
+                        record,
+                        delivery_key,
+                        group,
+                        sequence,
+                        delivered,
+                        interrupted,
+                        results,
+                        trigger,
+                    ),
+                    eager_start=True,
+                )
+                await async_drain_on_cancel(cleanup)
+
+    async def _async_finish_delivery(
+        self,
+        record: NotificationRecord,
+        revision: int,
+        trigger: dict[str, Any],
+        event: str,
+        resolution: dict[str, Any] | None,
+        *,
+        allow_delivery: bool,
+    ) -> None:
+        """Publish the outcome before the resolution, even when both were saved together."""
+        if not self._revision_live(record, revision):
+            return
+        occurrence = record.notification_count
+        if event == "notification_sent" and record.status != "expired":
+            self._event("triggered", record, trigger)
+        else:
+            self._broadcast(event, record, record.id)
+
+        # A listener can start another action immediately on the HA event loop.
+        if not self._revision_live(record, revision) or record.notification_count != occurrence:
+            return
+        if resolution is not None:
+            await self._async_finish_resolution(record, revision, resolution, allow_delivery)
+        elif record.active_occurrence:
+            await self._async_resolve_if_current(record, allow_delivery=allow_delivery)
+        elif (
+            not record.enabled
+            and record.status == "disabled"
+            and (record.id, revision) not in self._delivery_store()
+        ):
+            # Rebuilding an unchanged watch would cancel independent duration
+            # timers and partial matches already collected for the next cycle.
+            await self.async_rebuild(record)
 
     async def _async_finish_interrupted(
         self,
@@ -1310,6 +1356,7 @@ class NotificationManager:
         delivered: bool,
         interrupted: bool,
         results: list[dict[str, Any]] | None,
+        trigger: dict[str, Any],
     ) -> None:
         """Settle a cancellation or a permission stop without reviving the watch."""
         async with self._lock(record.id):
@@ -1320,6 +1367,8 @@ class NotificationManager:
                 return
             stopped = record.revision != key[1]
             if stopped and record.status != "error":
+                group.pending.pop(sequence, None)
+                self._release_reservations(key, group)
                 return
             group.settle(
                 record,
@@ -1327,17 +1376,56 @@ class NotificationManager:
                 keep=delivered or interrupted,
                 results=None if stopped else results,
             )
+            pending_resolution = self._release_reservations(key, group)
             if interrupted:
-                self._add_history(
-                    record,
-                    "delivery_interrupted",
-                    "Delivery interrupted after dispatch. The reserved occurrence was retained.",
+                event = "delivery_interrupted"
+                summary = (
+                    "Delivery interrupted after dispatch. The reserved occurrence was retained."
                 )
             elif delivered:
-                self._add_history(record, "notification_sent", "Notification delivery completed")
+                event = "notification_sent"
+                summary = "Notification delivery completed"
+            else:
+                event = "delivery_interrupted"
+                summary = "Delivery did not complete. The reserved occurrence was released."
+            self._add_history(record, event, summary)
+            resolution = (
+                None if stopped else self._apply_pending_resolution(record, pending_resolution)
+            )
             await self.store.async_save()
             if stopped:
                 self._broadcast("error", record, record.id)
+                return
+        await self._async_finish_delivery(
+            record, key[1], trigger, event, resolution, allow_delivery=False
+        )
+
+    def _apply_pending_resolution(
+        self, record: NotificationRecord, pending: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        # The listener already checked owner access when queueing this transition.
+        # Save it with the delivery outcome so cancellation or unload cannot lose
+        # a one-time event between writes. Sending still requires a fresh check.
+        if (
+            pending is not None
+            and record.active_occurrence
+            and self._can_apply_pending_resolution(record, pending)
+            and self._record_resolution(record, pending)
+        ):
+            return pending
+        return None
+
+    def _record_resolution(self, record: NotificationRecord, trigger: dict[str, Any]) -> bool:
+        """Apply one accepted resolution under the watch lock."""
+        if not self._lifecycle_events.accept(record.id, trigger):
+            return False
+        record.active_occurrence = False
+        policy = record.definition["repeat_policy"]
+        complete = policy == "once" or (policy == "limited" and record.remaining() == 0)
+        record.enabled = not complete
+        record.status = "resolved" if complete else "watching"
+        self._add_history(record, "resolved", "Active occurrence resolved", {"trigger": trigger})
+        return True
 
     def _can_apply_pending_resolution(
         self, record: NotificationRecord, trigger: dict[str, Any]
@@ -1361,7 +1449,9 @@ class NotificationManager:
             and self._resolution_context_for_state(record, definition, state) is not None
         )
 
-    async def _async_resolve(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
+    async def _async_resolve(
+        self, record_id: str, revision: int, trigger: dict[str, Any], *, allow_delivery: bool = True
+    ) -> None:
         record = self.store.records.get(record_id)
         if (
             record is None
@@ -1384,30 +1474,27 @@ class NotificationManager:
             if inflight in self._delivery_store():
                 self._pending_resolution_store()[inflight] = deepcopy(trigger)
                 return
-            if not self._lifecycle_events.accept(record_id, trigger):
+            if not self._record_resolution(record, trigger):
                 return
-            record.active_occurrence = False
-            policy = record.definition["repeat_policy"]
-            complete = policy == "once" or (policy == "limited" and record.remaining() == 0)
-            record.enabled = not complete
-            record.status = "resolved" if complete else "watching"
-            self._add_history(
-                record, "resolved", "Active occurrence resolved", {"trigger": trigger}
-            )
-            saved, cancelled = await self._async_save_transition()
-            if not saved and cancelled is None and record.definition.get("resolved_message"):
-                self._add_history(
-                    record,
-                    "delivery_failed",
-                    "Resolution message skipped because the change could not be saved",
-                    {"phase": "resolution"},
-                )
+            saved, cancelled = await self._async_save_transition(resolution=record)
+        await self._async_finish_resolution(record, revision, trigger, saved and allow_delivery)
+        if cancelled is not None:
+            raise cancelled
+
+    async def _async_finish_resolution(
+        self,
+        record: NotificationRecord,
+        revision: int,
+        trigger: dict[str, Any],
+        allow_delivery: bool,
+    ) -> None:
+        occurrence = record.notification_count
+        if not self._resolution_is_current(record, revision, occurrence):
+            return
         try:
             if record.definition.get("clear_on_resolve", True):
                 async_clear(self.hass, record.id)
-            if cancelled is not None:
-                raise cancelled
-            if saved and (source := record.definition.get("resolved_message")):
+            if allow_delivery and (source := record.definition.get("resolved_message")):
                 await self._async_send_resolution(record, revision, occurrence, trigger, source)
         finally:
             # Delivery may be cancelled after the resolution is already on disk.

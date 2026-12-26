@@ -216,7 +216,9 @@ class LifecycleNotificationManager(NotificationManager):
         await self._async_finish_change(record, runtime)
         return self._change_result("rearmed", record, cancelled)
 
-    async def _async_resolve_if_current(self, record: NotificationRecord) -> None:
+    async def _async_resolve_if_current(
+        self, record: NotificationRecord, *, allow_delivery: bool = True
+    ) -> None:
         """Resolve current matches, respecting an optional stability duration."""
         context = self._current_resolution_context(record)
         if context is None:
@@ -227,7 +229,9 @@ class LifecycleNotificationManager(NotificationManager):
             return
         seconds = duration_seconds(definition.get("for"))
         if not seconds:
-            await self._async_resolve(record.id, record.revision, context)
+            await self._async_resolve(
+                record.id, record.revision, context, allow_delivery=allow_delivery
+            )
             return
 
         runtime = self._runtimes.get(record.id)
