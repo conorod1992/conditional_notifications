@@ -3419,3 +3419,86 @@ async def test_created_during_startup_respects_requested_duration_policy(
     assert manager._runtimes[r.id].ready
     assert (0 in manager._runtimes[r.id]._duration) is match_current
     assert "Unable to remove unknown job listener" not in caplog.text
+
+
+@pytest.mark.parametrize("calendar_first", [False, True])
+async def test_mixed_calendar_does_not_hide_broken_sibling(manager, monkeypatch, calendar_first):
+    start = dt_util.now() + timedelta(hours=1)
+    branches = [
+        {"trigger": "event", "event_type": "local_good"},
+        {"trigger": "event", "event_type": "{{ 1 / 0 }}"},
+    ]
+    branches.insert(
+        0 if calendar_first else 2,
+        {
+            "trigger": "calendar",
+            "entity_id": "calendar.work",
+            "event": "start",
+            "offset": "00:00:00",
+        },
+    )
+    r = await create(manager, available_from=start.isoformat(), triggers=[{"triggers": branches}])
+    monkeypatch.setattr(dt_util, "now", lambda: start)
+    await manager._async_start_watching(r, manager._runtimes[r.id])
+    assert not r.enabled and r.status == "error"
+    assert not manager.hass.bus.async_listeners().get("local_good")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_grouped_numeric_attribute_uses_firing_branch(manager, mixed):
+    h = manager.hass
+    h.states.async_set("sensor.room", "100", {"temperature": 15})
+    first = (
+        {
+            "trigger": "calendar",
+            "entity_id": "calendar.work",
+            "event": "start",
+            "offset": "00:00:00",
+            "enabled": "{{ false }}",
+        }
+        if mixed
+        else {"trigger": "event", "event_type": "local_other"}
+    )
+    numeric = {
+        "trigger": "numeric_state",
+        "entity_id": "sensor.room",
+        "attribute": "temperature",
+        "above": 20,
+        "id": "hot",
+    }
+    r = await create(
+        manager,
+        triggers=[{"triggers": [first, numeric]}],
+        message="Temperature {{ trigger.value }}",
+    )
+    h.states.async_set("sensor.room", "100", {"temperature": 25})
+    await h.async_block_till_done()
+    assert r.notification_count == 1
+    assert r.last_trigger["idx"] == "1"
+    assert r.last_trigger["id"] == "hot"
+    assert r.last_trigger["trigger_index"] == 0
+    assert r.last_trigger["value"] == 25
+    assert r.last_trigger["previous_value"] == 15
+    assert core.async_deliver.call_args.args[3] == "Temperature 25.0"
+
+
+async def test_grouped_numeric_resolution_uses_attribute(manager):
+    h = manager.hass
+    h.states.async_set("sensor.room", "100", {"temperature": 25})
+    numeric = {
+        "trigger": "numeric_state",
+        "entity_id": "sensor.room",
+        "attribute": "temperature",
+        "below": 20,
+    }
+    r = await create(
+        manager,
+        resolve_when={"triggers": [numeric]},
+        resolved_message="Cooled to {{ trigger.value }}",
+    )
+    await manager.async_trigger_now(r)
+    assert r.active_occurrence
+    h.states.async_set("sensor.room", "100", {"temperature": 15})
+    await h.async_block_till_done()
+    assert not r.active_occurrence
+    assert core.async_deliver.call_args.args[3] == "Cooled to 15.0"
