@@ -25,6 +25,10 @@ from .validation import DefinitionError
 _LOGGER = logging.getLogger(__name__)
 
 
+class CalendarAttachmentError(DefinitionError):
+    """HA could not attach a validated trigger slot containing a calendar."""
+
+
 def is_native_trigger(definition: dict[str, Any]) -> bool:
     """Return whether a trigger uses Home Assistant's native trigger schema."""
     return (
@@ -273,6 +277,15 @@ async def _async_initialize_native(
     # A group can return a remover for *some* branches and log errors for
     # others. The owning runtime will unwind all successful attachments.
     if failed:
+        # HA flattens groups and normalizes trigger/platform aliases during
+        # validation. Classify just this slot, not the watch's other triggers.
+        if any(
+            trigger_kind(branch) == "calendar" and branch.get("enabled") is not False
+            for branch in validated
+        ):
+            raise CalendarAttachmentError(
+                path, "Home Assistant did not attach the calendar trigger"
+            )
         raise DefinitionError(path, "Home Assistant did not attach the trigger")
     # None without errors means all fragments were intentionally disabled.
     return remove is not None

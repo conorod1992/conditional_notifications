@@ -742,7 +742,8 @@ class NotificationManager:
                 description=normalized.get("description"),
             )
             change_enabled = "enabled" in changes and (
-                semantic_change or not self._cycle_finished(record)
+                semantic_change
+                or (requested_enabled != record.enabled and not self._cycle_finished(record))
             )
             if change_enabled:
                 candidate.enabled = requested_enabled
@@ -771,7 +772,7 @@ class NotificationManager:
             live = self._runtimes.get(record.id)
             reuse = (
                 live is not None
-                and getattr(live, "ready", False)
+                and (getattr(live, "ready", False) or getattr(live, "awaiting_attachment", False))
                 and not live.cancelled
                 and not semantic_change
                 and candidate.enabled == record.enabled

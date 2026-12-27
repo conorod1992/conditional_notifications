@@ -3243,3 +3243,179 @@ async def test_voice_storage_failure_identifies_applied_creation(manager, monkey
     assert result["error"] == "storage_unconfirmed" and result["applied"] is True
     assert len(manager.store.records) == 1
     assert "Do not repeat" in result["message"]
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("include_enabled", [False, True])
+async def test_edit_preserves_already_matching_resolution_timer(
+    manager, monkeypatch, native, include_enabled
+):
+    timers = []
+
+    def capture(_hass, _delay, callback):
+        timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", capture
+    )
+    h = manager.hass
+    h.states.async_set("binary_sensor.door", "on")
+    resolution = {
+        "trigger" if native else "type": "state",
+        "entity_id": "binary_sensor.door",
+        "to": "on",
+        "for": 60,
+    }
+    r = await create(manager, resolve_when=resolution, resolved_message="Cleared")
+    await manager.async_trigger_now(r)
+    assert r.active_occurrence and len(timers) == 1
+    changes = {"title": "New title", "resolved_message": "New cleared message"}
+    if include_enabled:
+        changes["enabled"] = True
+    await manager.async_update(r, changes)
+    assert len(timers) == 1
+    timers[0](dt_util.now())
+    await h.async_block_till_done()
+    assert not r.active_occurrence and r.status == "watching"
+    assert core.async_deliver.await_count == 2
+    assert core.async_deliver.await_args.args[3] == "New cleared message"
+
+
+async def test_replaced_resolution_rule_ignores_old_duration_callback(manager, monkeypatch):
+    timers = []
+
+    def capture(_hass, _delay, callback):
+        timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", capture
+    )
+    h = manager.hass
+    h.states.async_set("binary_sensor.door", "on")
+    r = await create(manager, resolve_when={**DOOR, "for": 60})
+    await manager.async_trigger_now(r)
+    await manager.async_update(r, {"resolve_when": {**DOOR, "for": 120}})
+    await manager.async_trigger_now(r)
+    assert len(timers) == 2
+    timers[0](dt_util.now())
+    await h.async_block_till_done()
+    assert r.active_occurrence
+    timers[1](dt_util.now())
+    await h.async_block_till_done()
+    assert not r.active_occurrence
+
+
+@pytest.mark.parametrize("spelling", ["trigger", "platform", "group", "resolution"])
+async def test_scheduled_calendar_retries_supported_forms(manager, monkeypatch, spelling):
+    from custom_components.conditional_notifications import native_manager
+
+    calendar = {
+        "platform" if spelling in ("platform", "resolution") else "trigger": "calendar",
+        "entity_id": "calendar.work",
+        "event": "start",
+        "offset": "00:00:00",
+    }
+    event = {"trigger": "event", "event_type": "scheduled_other"}
+    fields = {"triggers": [calendar]}
+    if spelling == "group":
+        fields = {"triggers": [{"triggers": [event, calendar]}]}
+    elif spelling == "resolution":
+        fields = {"triggers": [event], "resolve_when": calendar}
+    start = dt_util.now() + timedelta(hours=1)
+    r = await create(manager, available_from=start.isoformat(), **fields)
+    timers = []
+
+    def later(_hass, delay, callback):
+        timers.append((delay, callback))
+        return Mock()
+
+    monkeypatch.setattr(native_manager, "async_call_later", later)
+    monkeypatch.setattr(dt_util, "now", lambda: start)
+    await manager._async_start_watching(r, manager._runtimes[r.id])
+    assert r.enabled and r.status == "retrying"
+    assert len(timers) == 1 and timers[0][0] == 5
+    assert not manager.hass.bus.async_listeners().get("scheduled_other")
+    await manager.async_delete(r)
+    timers[0][1](None)
+    await manager.hass.async_block_till_done()
+    assert r.id not in manager._runtimes
+
+
+@pytest.mark.parametrize("match_current", [False, True])
+async def test_calendar_retry_preserves_scheduled_duration_policy(
+    manager, monkeypatch, match_current
+):
+    from custom_components.conditional_notifications import native_manager
+
+    start = dt_util.now() + timedelta(hours=1)
+    manager.hass.states.async_set("binary_sensor.door", "on")
+    r = await create(
+        manager,
+        available_from=start.isoformat(),
+        match_current_state=match_current,
+        triggers=[
+            {
+                "trigger": "calendar",
+                "entity_id": "calendar.work",
+                "event": "start",
+                "offset": "00:00:00",
+            },
+            {**DOOR, "for": 60},
+        ],
+    )
+    monkeypatch.setattr(dt_util, "now", lambda: start)
+    retry = Mock(return_value=Mock())
+    monkeypatch.setattr(native_manager, "async_call_later", retry)
+    await manager._async_start_watching(r, manager._runtimes[r.id])
+    assert r.status == "retrying"
+    await manager.async_update(r, {"title": "Updated during retry"})
+    retry.assert_called_once()
+    monkeypatch.setattr(native_manager, "async_attach_native_trigger", AsyncMock())
+    retry.call_args.args[2](None)
+    await manager.hass.async_block_till_done()
+    assert r.status == "watching"
+    assert (1 in manager._runtimes[r.id]._duration) is match_current
+
+
+async def test_calendar_does_not_mask_an_unrelated_bad_scheduled_trigger(manager, monkeypatch):
+    start = dt_util.now() + timedelta(hours=1)
+    r = await create(
+        manager,
+        available_from=start.isoformat(),
+        triggers=[
+            {"trigger": "event", "event_type": "{{ 1 / 0 }}"},
+            {
+                "trigger": "calendar",
+                "entity_id": "calendar.work",
+                "event": "start",
+                "offset": "00:00:00",
+            },
+        ],
+    )
+    monkeypatch.setattr(dt_util, "now", lambda: start)
+    await manager._async_start_watching(r, manager._runtimes[r.id])
+    assert not r.enabled and r.status == "error"
+
+
+@pytest.mark.parametrize("match_current", [False, True])
+@pytest.mark.parametrize("edit", [False, True])
+async def test_created_during_startup_respects_requested_duration_policy(
+    manager, match_current, edit, caplog
+):
+    from homeassistant.core import CoreState
+
+    h = manager.hass
+    h.set_state(CoreState.starting)
+    h.states.async_set("binary_sensor.door", "on")
+    r = await create(manager, match_current_state=match_current, triggers=[{**DOOR, "for": 60}])
+    if edit:
+        await manager.async_update(r, {"title": "Updated before startup"})
+    assert not manager._runtimes[r.id]._duration
+    h.set_state(CoreState.running)
+    h.bus.async_fire("homeassistant_started")
+    await h.async_block_till_done()
+    assert manager._runtimes[r.id].ready
+    assert (0 in manager._runtimes[r.id]._duration) is match_current
+    assert "Unable to remove unknown job listener" not in caplog.text

@@ -97,6 +97,7 @@ class RuntimeSubscriptions:
         self._duration: dict[int, Callable[[], None]] = {}
         self._guards: dict[int, Callable[[], None]] = {}
         self.retry_delay = 0
+        self.awaiting_attachment = False
         self.ready = False
         self.cancelled = False
 

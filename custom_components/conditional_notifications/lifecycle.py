@@ -250,12 +250,10 @@ class LifecycleNotificationManager(NotificationManager):
             lambda state: self._resolution_context_for_state(record, definition, state) is not None,
         )
 
-        def duration_done(
-            record_id: str = record.id,
-            revision: int = record.revision,
-        ) -> None:
+        def duration_done() -> None:
+            # Cosmetic edits retarget this runtime without restarting the proof.
             self._schedule_task(
-                self._async_resolve_after_duration(record_id, revision),
+                self._async_resolve_after_duration(record.id, runtime.revision),
             )
 
         # If Home Assistant restarted, or the alert became active while the

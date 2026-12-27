@@ -722,7 +722,7 @@ If Home Assistant cannot write the store, check **Settings → System → Repair
 
 The `conditional_notifications/history` WebSocket command still returns an array when no paging options are supplied. A `limit` of 1–200 or a cursor requests a page containing `items`, `total`, `next_cursor` and `reset`. Use `before` for older entries or `since` for newer ones, passing an event ID. The server applies ownership filters first. Replace cached rows when `reset` is true.
 
-Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Changing the trigger rules or deleting a watch invalidates its previous listeners. Cosmetic changes preserve pending timers. A scheduled start honors **Match current state**.
+Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Changing the trigger rules or deleting a watch invalidates its previous listeners. Cosmetic changes preserve pending trigger and auto-resolution timers, including when a watch is waiting for startup or a calendar retry. A scheduled start honors **Match current state**.
 
 Restored watches attach observers after Home Assistant starts. If an observer such as a calendar is temporarily unavailable, its watch shows **Retrying** and retries after 5 seconds, doubling the interval up to 5 minutes. An expiry during retry does not send a no-event message.
 

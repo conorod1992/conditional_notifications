@@ -24,6 +24,7 @@ from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificati
 from .manager import NotFound, NotificationManager
 from .models import NotificationRecord, parse_datetime, utc_iso
 from .native_automation import (
+    CalendarAttachmentError,
     async_attach_native_resolution_trigger,
     async_attach_native_trigger,
     async_build_native_condition_checkers,
@@ -460,6 +461,42 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         source = record.definition.get("resolve_when")
         return legacy_trigger_view(source) if isinstance(source, dict) else None
 
+    def _defer_attachment(
+        self,
+        record: NotificationRecord,
+        runtime: RuntimeSubscriptions,
+        allow_current: bool,
+        restore: bool,
+    ) -> None:
+        """Keep the original start policy through startup, retries and cosmetic edits."""
+        runtime.awaiting_attachment = True
+
+        @callback
+        def start(_: HomeAssistant | datetime) -> None:
+            if runtime.cancelled or not runtime.awaiting_attachment:
+                return
+            # Eager rebuild may cancel the old runtime inside this callback.
+            # HA has already consumed its one-shot listener at that point.
+            runtime.awaiting_attachment = False
+            self._schedule_task(
+                self._async_start_watching(
+                    record, runtime, allow_current=allow_current, restore=restore
+                )
+            )
+
+        unsubscribe = (
+            async_call_later(self.hass, runtime.retry_delay, start)
+            if runtime.retry_delay
+            else async_at_started(self.hass, start)
+        )
+
+        def cancel_pending() -> None:
+            if runtime.awaiting_attachment:
+                runtime.awaiting_attachment = False
+                unsubscribe()
+
+        runtime.add(cancel_pending)
+
     async def async_rebuild(
         self,
         record: NotificationRecord,
@@ -498,17 +535,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 return
 
             if self._waiting_for_start():
-
-                @callback
-                def started(_: HomeAssistant) -> None:
-                    if not runtime.cancelled:
-                        self._schedule_task(
-                            self._async_start_watching(
-                                record, runtime, allow_current=allow_current, restore=True
-                            )
-                        )
-
-                runtime.add(async_at_started(self.hass, started))
+                self._defer_attachment(record, runtime, allow_current, prove_current_durations)
                 return
 
             try:
@@ -518,13 +545,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             except (DefinitionError, HomeAssistantError, KeyError) as err:
                 # Validation succeeded earlier. An unavailable observer during
                 # restoration must not permanently quarantine its definition.
-                if not prove_current_durations and not any(
-                    item.get("trigger") == "calendar"
-                    for item in [
-                        *record.definition["triggers"],
-                        record.definition.get("resolve_when") or {},
-                    ]
-                ):
+                if not prove_current_durations and not isinstance(err, CalendarAttachmentError):
                     raise
                 if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
                     return
@@ -539,16 +560,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 if not await self._async_setup_window(record, retry):
                     return
 
-                @callback
-                def again(_: datetime) -> None:
-                    if not retry.cancelled:
-                        self._schedule_task(
-                            self._async_start_watching(
-                                record, retry, allow_current=allow_current, restore=True
-                            )
-                        )
-
-                retry.add(async_call_later(self.hass, retry.retry_delay, again))
+                self._defer_attachment(record, retry, allow_current, prove_current_durations)
                 self._broadcast("updated", record, record.id)
                 return
             if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
