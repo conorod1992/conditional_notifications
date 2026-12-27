@@ -213,13 +213,13 @@ class LifecycleNotificationManager(NotificationManager):
                 "rearmed",
                 "Conditional notification re-armed; runtime progress reset",
             )
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
 
         # A previous active occurrence may have created a tagged persistent
         # notification. Re-arming explicitly abandons that occurrence.
         async_clear(self.hass, record.id)
         await self._async_finish_change(record, runtime)
-        return self._change_result("rearmed", record, cancelled)
+        return self._change_result("rearmed", record, deferred_error)
 
     async def _async_resolve_if_current(
         self, record: NotificationRecord, *, allow_delivery: bool = True

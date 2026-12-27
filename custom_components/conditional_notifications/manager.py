@@ -56,6 +56,10 @@ class RevisionConflict(HomeAssistantError):
     """A mutation was based on stale state or raced active delivery."""
 
 
+class StorageUnconfirmed(HomeAssistantError):
+    """The live change was published but HA did not confirm the write."""
+
+
 class NotificationManager:
     """Own records, subscriptions, timers, history, and delivery transitions."""
 
@@ -563,15 +567,20 @@ class NotificationManager:
             self._runtimes[record.id] = runtime
         return runtime
 
-    async def _async_save_published(self) -> asyncio.CancelledError | None:
-        """Defer caller cancellation until a published mutation is operational.
+    async def _async_save_published(self) -> asyncio.CancelledError | StorageUnconfirmed | None:
+        """Report cancellation or a failed write after finishing a live change.
 
         Once the live record has changed, HA may already have written it. The
         caller still needs to leave the mutation lock, install the timers or
         complete deletion, and notify subscribers before propagating cancellation.
         """
-        _, cancelled = await self._async_save_transition()
-        return cancelled
+        saved, cancelled = await self._async_save_transition()
+        if cancelled is not None or saved:
+            return cancelled
+        return StorageUnconfirmed(
+            "Change applied in memory, but storage did not confirm the save. "
+            "Check Home Assistant Repairs before restarting. Do not repeat the action."
+        )
 
     async def _async_save_transition(
         self, *, resolution: NotificationRecord | None = None
@@ -599,14 +608,17 @@ class NotificationManager:
         return saved, None
 
     def _change_result(
-        self, event: str, record: NotificationRecord, cancelled: asyncio.CancelledError | None
+        self,
+        event: str,
+        record: NotificationRecord,
+        deferred_error: asyncio.CancelledError | StorageUnconfirmed | None,
     ) -> dict[str, Any]:
         # Window setup can await a provider outside the mutation lock. A
         # concurrent deletion must remain the last event for that watch.
         if self.store.records.get(record.id) is record:
             self._event(event, record)
-        if cancelled is not None:
-            raise cancelled
+        if deferred_error is not None:
+            raise deferred_error
         return record.public_dict(dt_util.now())
 
     async def _async_finish_change(
@@ -657,7 +669,7 @@ class NotificationManager:
             self._runtimes[record.id] = runtime
         self.store.records[record.id] = record
         self._add_history(record, "created", "Conditional notification created")
-        cancelled = await self._async_save_published()
+        deferred_error = await self._async_save_published()
         try:
             await self._async_finish_change(record, runtime, allow_current=True)
         except Exception:
@@ -671,7 +683,7 @@ class NotificationManager:
             ]
             await self.store.async_save()
             raise
-        return self._change_result("created", record, cancelled)
+        return self._change_result("created", record, deferred_error)
 
     async def async_update(
         self,
@@ -789,12 +801,12 @@ class NotificationManager:
                 else "Definition updated",
                 {"runtime_reset": semantic_change},
             )
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
         if abandoned_active_occurrence:
             async_clear(self.hass, record.id)
         if not reuse:
             await self._async_finish_change(record, runtime)
-        return self._change_result("updated", record, cancelled)
+        return self._change_result("updated", record, deferred_error)
 
     async def async_duplicate(
         self, record: NotificationRecord, owner_id: str | None, name: str | None = None
@@ -815,7 +827,7 @@ class NotificationManager:
             self.store.records.pop(record.id, None)
             delivery_tasks = self._clear_delivery_state(record.id)
             self._add_history(record, "deleted", "Conditional notification deleted")
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
         for task in delivery_tasks:
             task.cancel()
         async_clear(self.hass, record.id)
@@ -823,15 +835,28 @@ class NotificationManager:
             f"{DOMAIN}_deleted", {"notification_id": record.id, "name": record.name}
         )
         self._broadcast("deleted", record, record.id)
-        if cancelled is not None:
-            raise cancelled
+        if deferred_error is not None:
+            raise deferred_error
         return {"id": record.id, "deleted": True}
+
+    def _already_watching(self, record: NotificationRecord) -> bool:
+        """A repeated activation must not tear down running timers or partial matches."""
+        runtime = self._runtimes.get(record.id)
+        return bool(
+            record.enabled
+            and not record.paused
+            and runtime
+            and runtime.ready
+            and not runtime.cancelled
+        )
 
     async def async_set_paused(self, record: NotificationRecord, paused: bool) -> dict[str, Any]:
         async with self._lock(record.id):
             self._require_current_record(record)
             self._ensure_not_delivering(record.id)
             if record.status == "expired" or self._cycle_finished(record):
+                return record.public_dict(dt_util.now())
+            if not paused and self._already_watching(record):
                 return record.public_dict(dt_util.now())
             candidate = replace(record, paused=paused)
             candidate.status = (
@@ -840,15 +865,17 @@ class NotificationManager:
             runtime = await self._async_replace_record(record, candidate)
             event = "paused" if paused else "resumed"
             self._add_history(record, event, f"Conditional notification {event}")
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
         await self._async_finish_change(record, runtime)
-        return self._change_result(event, record, cancelled)
+        return self._change_result(event, record, deferred_error)
 
     async def async_set_enabled(self, record: NotificationRecord, enabled: bool) -> dict[str, Any]:
         async with self._lock(record.id):
             self._require_current_record(record)
             self._ensure_not_delivering(record.id)
             if record.status == "expired" or self._cycle_finished(record):
+                return record.public_dict(dt_util.now())
+            if enabled and self._already_watching(record):
                 return record.public_dict(dt_util.now())
             candidate = replace(record, enabled=enabled)
             if enabled and record.status == "error":
@@ -858,9 +885,9 @@ class NotificationManager:
             )
             runtime = await self._async_replace_record(record, candidate)
             self._add_history(record, "updated", "Enabled" if enabled else "Disabled")
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
         await self._async_finish_change(record, runtime)
-        return self._change_result("updated", record, cancelled)
+        return self._change_result("updated", record, deferred_error)
 
     def _seed_current_duration(
         self,
@@ -1350,7 +1377,7 @@ class NotificationManager:
                         record, "delivery_failed", summary, {"occurrence": occurrence}
                     )
                     # Replace any queued snapshot that included the failed reservation.
-                    cancelled = await self._async_save_published()
+                    _, cancelled = await self._async_save_transition()
                     self._broadcast("delivery_failed", record, record_id)
                     if cancelled is not None:
                         raise cancelled
@@ -1910,11 +1937,11 @@ class NotificationManager:
         else:
             self.store.history.clear()
         removed = before - len(self.store.history)
-        cancelled = await self._async_save_published()
+        deferred_error = await self._async_save_published()
         if clear_snapshots:
             self.broadcast_reload()
         elif removed:
             self._broadcast("history_cleared", None, "")
-        if cancelled is not None:
-            raise cancelled
+        if deferred_error is not None:
+            raise deferred_error
         return {"removed": removed}

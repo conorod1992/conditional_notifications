@@ -19,7 +19,7 @@ from .websocket import async_register_websocket
 type ConditionalNotificationsConfigEntry = ConfigEntry[LifecycleNotificationManager]
 
 # Relative module imports do not inherit an entry-point query string.
-_PANEL_ASSET_PREFIX = f"/conditional_notifications_assets/{VERSION}-5"
+_PANEL_ASSET_PREFIX = f"/conditional_notifications_assets/{VERSION}-6"
 _PANEL_MODULE_FILES = (
     "conditional-notifications-panel.js",
     "conditional-notifications-panel-status.js",

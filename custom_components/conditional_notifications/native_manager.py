@@ -233,7 +233,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 self.store.invalid_records.append(item)
                 if reason is not None:
                     self.store.invalid_reasons[record_id] = reason
-                await self._async_save_published()
+                await self._async_save_transition()
                 raise
             self._refresh_repair_issue()
             self.broadcast_reload()
@@ -301,12 +301,12 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             self._add_history(
                 record, "recovered", "Quarantined notification repaired; progress reset"
             )
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
         self._refresh_repair_issue()
         if self.store.records.get(record_id) is record:
             self._broadcast("recovered", record, record.id)
-        if cancelled is not None:
-            raise cancelled
+        if deferred_error is not None:
+            raise deferred_error
         return record.public_dict(dt_util.now())
 
     async def async_shutdown(self, *, save: bool = True) -> None:

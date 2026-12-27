@@ -616,6 +616,16 @@ class ConditionalNotificationsPanel extends BasePanel {
         await this.refresh(true);
       } catch (error) {
         if (this.editor !== submitted) return;
+        if (error?.code === "storage_unconfirmed") {
+          // HA has already applied this change. Resubmitting can create a duplicate.
+          this.dirty = false;
+          this.editorSaving = false;
+          this._conditionalNotificationsSavePromise = undefined;
+          this.closeEditor(true);
+          this.showToast(error.message);
+          await this.refresh(true);
+          return;
+        }
         if (error?.code === "invalid_definition") {
           const message = error.message || String(error);
           const separator = message.indexOf(":");

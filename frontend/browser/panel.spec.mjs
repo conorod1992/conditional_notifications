@@ -980,3 +980,32 @@ test("native review includes thresholds, duration, units and missing entity advi
   expect(preview.entities).toContain("binary_sensor.typo");
   expect(preview.entities).not.toContain("sensor.test");
 });
+
+test("applied changes with unconfirmed storage are not offered for resubmission", async ({
+  page,
+}) => {
+  await boot(page, { records: [record()] });
+  await page.locator('[data-edit="one"]').click();
+  await page.evaluate(() => {
+    const call = window.panel.hass.callWS;
+    window.panel.hass.callWS = async (request) => {
+      if (request.type.endsWith("/update"))
+        throw {
+          code: "storage_unconfirmed",
+          message:
+            "Change applied in memory, but storage did not confirm the save.",
+        };
+      return call(request);
+    };
+  });
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  await expect(page.locator(".toast")).toContainText("storage did not confirm");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => window.calls.filter((row) => row.type.endsWith("/list")).length,
+      ),
+    )
+    .toBeGreaterThan(1);
+});

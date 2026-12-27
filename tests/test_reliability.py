@@ -3156,3 +3156,90 @@ async def test_edit_during_callback_permission_lookup(manager, monkeypatch, revo
         core.async_deliver.assert_not_awaited()
     else:
         assert r.notification_count == 1 and core.async_deliver.await_args.args[2] == "Updated"
+
+
+@pytest.mark.parametrize(
+    "operation", ["create", "update", "pause", "disable", "delete", "rearm", "clear", "recover"]
+)
+async def test_storage_failure_is_not_reported_as_a_successful_mutation(
+    manager, monkeypatch, operation
+):
+    r = await create(manager)
+    if operation == "recover":
+        item = r.as_dict()
+        await manager.async_delete(r)
+        manager.store.invalid_records.append(item)
+        await manager.store.async_save()
+    before = on_disk(manager)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            manager.store._store, "_write_prepared_data", Mock(side_effect=WriteError("disk full"))
+        )
+        with pytest.raises(HomeAssistantError, match="storage"):
+            if operation == "create":
+                await create(manager, name="Second")
+            elif operation == "update":
+                await manager.async_update(r, {"title": "Updated"})
+            elif operation == "pause":
+                await manager.async_set_paused(r, True)
+            elif operation == "disable":
+                await manager.async_set_enabled(r, False)
+            elif operation == "delete":
+                await manager.async_delete(r)
+            elif operation == "rearm":
+                await manager.async_rearm(r)
+            elif operation == "clear":
+                await manager.async_clear_history(None)
+            else:
+                await manager.async_recover(r.id, r.definition, "admin", True)
+    assert on_disk(manager) == before
+    assert ir.async_get(manager.hass).async_get_issue(DOMAIN, "storage_write_failed")
+    assert await manager.store.async_save()
+    assert not ir.async_get(manager.hass).async_get_issue(DOMAIN, "storage_write_failed")
+    assert {row["id"] for row in on_disk(manager)} == set(manager.store.records)
+    for record in manager.store.records.values():
+        assert manager._runtimes[record.id].ready == (record.enabled and not record.paused)
+
+
+@pytest.mark.parametrize("operation", ["enable", "resume"])
+async def test_repeated_activation_preserves_pending_timer(manager, monkeypatch, operation):
+    timers = []
+
+    def capture(_hass, _delay, callback):
+        timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", capture
+    )
+    h = manager.hass
+    h.states.async_set("binary_sensor.door", "off")
+    r = await create(manager, triggers=[{**DOOR, "for": 60}])
+    h.states.async_set("binary_sensor.door", "on")
+    await h.async_block_till_done()
+    assert len(timers) == 1
+    if operation == "enable":
+        await manager.async_set_enabled(r, True)
+    else:
+        await manager.async_set_paused(r, False)
+    timers[0](dt_util.now())
+    await h.async_block_till_done()
+    assert r.notification_count == 1
+
+
+async def test_voice_storage_failure_identifies_applied_creation(manager, monkeypatch):
+    tool = CreateTool(manager)
+    definition = dict(name="Door", title="Door", message="Open", triggers=[SIGNAL])
+    with monkeypatch.context() as patch:
+        patch.setattr(manager.store, "async_save", AsyncMock(return_value=False))
+        result = await tool.async_call(
+            manager.hass,
+            llm.ToolInput(tool_name=tool.name, tool_args={"definition": definition}),
+            SimpleNamespace(context=None),
+        )
+    if hasattr(llm, "ToolResult"):
+        assert result.error
+        result = result.data
+    assert result["error"] == "storage_unconfirmed" and result["applied"] is True
+    assert len(manager.store.records) == 1
+    assert "Do not repeat" in result["message"]

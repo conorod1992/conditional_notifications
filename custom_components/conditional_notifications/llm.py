@@ -15,7 +15,7 @@ from homeassistant.util.json import JsonObjectType
 
 from .const import DOMAIN, NAME
 from .lifecycle import LifecycleNotificationManager
-from .manager import AmbiguousReference, NotFound
+from .manager import AmbiguousReference, NotFound, StorageUnconfirmed
 from .models import NotificationRecord
 from .security import MutationForbidden, require_mutation_access
 from .validation import DefinitionError
@@ -102,6 +102,8 @@ class _Tool(llm.Tool):
             data = await self._async_execute(hass, tool_input, llm_context)
         except DefinitionError as err:
             data = {"error": "invalid_definition", "field": err.field, "message": err.message}
+        except StorageUnconfirmed as err:
+            data = {"error": "storage_unconfirmed", "message": str(err), "applied": True}
         if hasattr(llm, "ToolResult"):
             return llm.ToolResult(data=data, error=bool(data.get("error")))
         return data

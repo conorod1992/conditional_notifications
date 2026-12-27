@@ -10,7 +10,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
-from .manager import AmbiguousReference, DefinitionError, NotFound, RevisionConflict
+from .manager import (
+    AmbiguousReference,
+    DefinitionError,
+    NotFound,
+    RevisionConflict,
+    StorageUnconfirmed,
+)
 from .models import NotificationRecord
 from .native_manager import LifecycleNotificationManager
 from .security import can_mutate_record, require_mutation_access
@@ -30,6 +36,8 @@ def _send_error(connection: websocket_api.ActiveConnection, msg_id: int, err: Ex
         connection.send_result(msg_id, {"error": "ambiguous", "candidates": err.candidates})
     elif isinstance(err, DefinitionError):
         connection.send_error(msg_id, "invalid_definition", f"{err.field}: {err.message}")
+    elif isinstance(err, StorageUnconfirmed):
+        connection.send_error(msg_id, "storage_unconfirmed", str(err))
     elif isinstance(err, RevisionConflict):
         connection.send_error(msg_id, "revision_conflict", str(err))
     elif isinstance(err, NotFound):
