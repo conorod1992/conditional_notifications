@@ -3623,3 +3623,118 @@ async def test_followup_delivery_respects_history_privacy(manager, phase):
         await manager._async_expire(record.id, record.revision)
     assert manager.store.history[-1].details == {"phase": phase}
     assert "private provider data" not in manager.store.history[-1].summary
+
+
+@pytest.mark.parametrize("correlated", [False, True])
+async def test_permission_lookup_cannot_move_a_signal_into_opening_hours(
+    manager, monkeypatch, correlated
+):
+    fields = {}
+    if correlated:
+        fields = {
+            "triggers": [SIGNAL, {"type": "named", "trigger_id": "other"}],
+            "match": "all_within",
+            "match_window": 30,
+        }
+    record = await create(manager, active_window={"start": "09:00", "end": "17:00"}, **fields)
+    opening = dt_util.now().replace(hour=9, minute=0, second=0, microsecond=0)
+    now = opening - timedelta(seconds=1)
+    monkeypatch.setattr(dt_util, "now", lambda: now)
+    check = manager._async_check_observation_access
+
+    async def delayed(watch):
+        nonlocal now
+        await check(watch)
+        now = opening
+
+    monkeypatch.setattr(manager, "_async_check_observation_access", delayed)
+
+    async def signal(index):
+        await manager._async_trigger(
+            record.id, record.revision, {"type": "named", "trigger_index": index}
+        )
+
+    await signal(0)
+    if correlated:
+        await signal(1)
+    assert record.notification_count == 0
+    await signal(0)
+    assert record.notification_count == 1
+
+
+@pytest.mark.parametrize("gap", [29, 30, 31])
+async def test_correlation_uses_signal_time_across_slow_permission_checks(
+    manager, monkeypatch, gap
+):
+    record = await create(
+        manager,
+        match="all_within",
+        match_window=30,
+        triggers=[SIGNAL, {"type": "named", "trigger_id": "other"}],
+    )
+    start = now = dt_util.now()
+    monkeypatch.setattr(dt_util, "now", lambda: now)
+    entered, release = asyncio.Event(), asyncio.Event()
+    check = manager._async_check_observation_access
+
+    async def delay_first(watch):
+        await check(watch)
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(manager, "_async_check_observation_access", delay_first)
+
+    async def signal(index):
+        await manager._async_trigger(
+            record.id, record.revision, {"type": "named", "trigger_index": index}
+        )
+
+    first = asyncio.create_task(signal(0))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        now = start + timedelta(seconds=gap)
+        await signal(1)
+    finally:
+        release.set()
+        await first
+    if gap > 30:
+        assert record.notification_count == 0
+        await signal(0)
+    else:
+        assert record.last_trigger["correlation"]["first_trigger_at"] == start.isoformat()
+    assert record.notification_count == 1
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_delayed_owner_lookup_rechecks_access_and_closing_time(manager, monkeypatch, revoke):
+    h = manager.hass
+    owner = ordinary_user(manager)
+    record = await create(
+        manager, "owner", triggers=[DOOR], active_window={"start": "09:00", "end": "17:00"}
+    )
+    closing = dt_util.now().replace(hour=17, minute=0, second=0, microsecond=0)
+    now = closing - timedelta(seconds=1)
+    monkeypatch.setattr(dt_util, "now", lambda: now)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup(user_id):
+        entered.set()
+        await release.wait()
+        return owner
+
+    h.auth.async_get_user.side_effect = lookup
+    h.states.async_set("binary_sensor.door", "off")
+    h.states.async_set("binary_sensor.door", "on")
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if revoke:
+            owner.is_active = False
+        else:
+            now = closing
+    finally:
+        release.set()
+        await h.async_block_till_done()
+    core.async_deliver.assert_not_awaited()
+    assert record.notification_count == 0
+    assert record.status == ("error" if revoke else "watching")

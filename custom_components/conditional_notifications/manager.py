@@ -1282,6 +1282,12 @@ class NotificationManager:
         return self._pending_resolution_store().pop(key, None)
 
     async def _async_trigger(self, record_id: str, revision: int, trigger: dict[str, Any]) -> None:
+        await self._async_process_trigger(record_id, revision, trigger, dt_util.now())
+
+    async def _async_process_trigger(
+        self, record_id: str, revision: int, trigger: dict[str, Any], observed_at: datetime
+    ) -> None:
+        """Check eligibility both at observation and after waiting for the watch lock."""
         record = self.store.records.get(record_id)
         if record is None or not self._revision_live(record, revision):
             return
@@ -1299,11 +1305,11 @@ class NotificationManager:
                     return
                 delivery_key = (record_id, revision)
                 now = dt_util.now()
-                if not record.is_temporally_active(now) or record.status in {
-                    "expired",
-                    "disabled",
-                    "resolved",
-                }:
+                if (
+                    not record.is_temporally_active(now)
+                    or not record.is_temporally_active(observed_at)
+                    or record.status in {"expired", "disabled", "resolved"}
+                ):
                     await self._async_persist_ignored(record, "Outside the active period")
                     return
                 if record.active_occurrence:

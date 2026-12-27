@@ -21,7 +21,7 @@ from homeassistant.util import dt as dt_util
 from .conditions import is_unknown_state, numeric_matches, numeric_value, state_value
 from .const import DOMAIN
 from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificationManager
-from .manager import NotFound, NotificationManager
+from .manager import NotFound
 from .models import NotificationRecord, parse_datetime, utc_iso
 from .native_automation import (
     CalendarAttachmentError,
@@ -695,6 +695,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         record = self.store.records.get(record_id)
         if record is None or record.revision != revision or not record.enabled or record.paused:
             return
+        # Owner lookup can suspend or finish out of order. Use the local
+        # observation time for window membership, before any permission wait.
+        observed_at = dt_util.now()
         observer = self._runtimes.get(record_id) if trigger.get("type") != "manual" else None
         authorized = await self._async_authorize_callback(record, revision, observer)
         if authorized is None:
@@ -705,7 +708,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         if trigger.get("type") != "manual" and record.definition.get("match", "any") != "any":
             if not record.enabled or record.paused:
                 return
-            correlated = self._correlate_trigger(record, trigger)
+            correlated = self._correlate_trigger(record, trigger, observed_at)
             if correlated is None:
                 return
             final_trigger = correlated
@@ -730,7 +733,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         trigger_token = CURRENT_TRIGGER.set(condition_trigger)
         checker_token = CURRENT_CONDITION_CHECKERS.set(checkers)
         try:
-            await NotificationManager._async_trigger(self, record_id, revision, final_trigger)
+            await self._async_process_trigger(record_id, revision, final_trigger, observed_at)
         finally:
             CURRENT_CONDITION_CHECKERS.reset(checker_token)
             CURRENT_TRIGGER.reset(trigger_token)

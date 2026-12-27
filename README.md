@@ -170,7 +170,7 @@ message: The door and hall motion were both detected within 30 seconds.
 repeat_policy: every
 ```
 
-With `match: all_within`, every configured trigger must occur within the chosen window. The order does not matter. If one signal becomes too old before the others occur, it is discarded from the current correlation window.
+With `match: all_within`, every configured trigger must occur within the chosen window. The order does not matter. The window uses the time each signal arrived, even when permission checks finish out of order or the clocks go back. If one signal becomes too old before the others occur, it is discarded from the current correlation window.
 
 ### Notify me when the front door opens, but only while I am away
 

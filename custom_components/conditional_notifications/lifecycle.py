@@ -88,8 +88,15 @@ class LifecycleNotificationManager(NotificationManager):
         key = (record.id, record.revision)
         store = self._correlation_store()
         matches = store.setdefault(key, {})
-        cutoff = current.timestamp() - window
+        # Later signals may finish authorization first. A delayed signal
+        # cannot displace a newer one or extend the window backwards.
+        stamp = current.timestamp()
+        if index in matches and matches[index][0].timestamp() > stamp:
+            return None
+        cutoff = stamp - window
         for old_index, (matched_at, _) in list(matches.items()):
+            if matched_at.timestamp() > stamp + window:
+                return None
             if matched_at.timestamp() < cutoff:
                 matches.pop(old_index, None)
 
@@ -99,8 +106,11 @@ class LifecycleNotificationManager(NotificationManager):
 
         ordered = [matches[item] for item in range(trigger_count)]
         store.pop(key, None)
-        first_at = min(item[0] for item in ordered)
-        last_at = max(item[0] for item in ordered)
+        # Local datetimes sharing a timezone compare by wall time during
+        # the repeated hour. Preserve the local offsets but order by instant.
+        times = [item[0] for item in ordered]
+        first_at = min(times, key=datetime.timestamp)
+        last_at = max(times, key=datetime.timestamp)
         combined = deepcopy(trigger)
         combined["matched_triggers"] = [item[1] for item in ordered]
         combined["correlation"] = {
