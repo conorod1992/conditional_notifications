@@ -7,14 +7,18 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
-from .conditions import is_unknown_state, state_value
+from .conditions import is_unknown_state, numeric_matches, numeric_value, state_value
 from .const import DOMAIN
 from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificationManager
 from .manager import NotFound, NotificationManager
@@ -264,6 +268,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 owner_id = user_id
             normalized = await self._async_validate_definition_for_owner(definition, owner_id)
             validate_service_targets(normalized)
+            self._check_new_deadline(normalized)
             record = NotificationRecord.create(normalized, owner_id)
             record.id = record_id
             record.enabled = bool(normalized.pop("enabled", True))
@@ -342,6 +347,48 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             runtime.cancel()
             raise
         return runtime
+
+    def _track_continuous_match(
+        self, runtime: RuntimeSubscriptions, definition: dict[str, Any], index: int
+    ) -> None:
+        """A new sensor reading need not end a previously delivered duration."""
+        key = str(index)
+        attribute = definition.get("attribute")
+
+        def matches(state: State) -> bool:
+            if definition["type"] == "numeric_state":
+                return numeric_matches(numeric_value(state, attribute), definition)
+            value = state_value(state, attribute)
+            return (
+                value is not None and not is_unknown_state(value) and value == definition.get("to")
+            )
+
+        @callback
+        def changed(event: Event) -> None:
+            if (
+                runtime.cancelled
+                or not runtime.ready
+                or self._runtimes.get(runtime.notification_id) is not runtime
+            ):
+                return
+            record = self.store.records.get(runtime.notification_id)
+            if record is None or key not in record.duration_matches:
+                return
+            old, new = event.data.get("old_state"), event.data.get("new_state")
+            if old is None or new is None or not matches(old) or not matches(new):
+                return
+            previous = old.last_updated if attribute else old.last_changed
+            current = new.last_updated if attribute else new.last_changed
+            proof = parse_datetime(record.duration_matches[key])
+            # Only extend a continuous chain. A gap must start a fresh timer.
+            # The next normal save (including unload) checkpoints this update.
+            if proof is not None and previous <= proof < current:
+                stamp = current.isoformat()
+                record.duration_matches = {**record.duration_matches, key: stamp}
+                if group := self._delivery_store().get((record.id, record.revision)):
+                    group.extend_duration(key, previous.isoformat(), stamp)
+
+        runtime.add(async_track_state_change_event(self.hass, [definition["entity_id"]], changed))
 
     def _seed_current_duration(
         self,
@@ -570,6 +617,15 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 attach_trigger(runtime, definition, index, accepted)
 
             projected = legacy_trigger_view(definition)
+            if (
+                projected
+                and projected.get("for")
+                and (
+                    projected["type"] == "numeric_state"
+                    or (projected["type"] == "state" and projected.get("attribute"))
+                )
+            ):
+                self._track_continuous_match(runtime, projected, index)
             if projected is not None and (
                 prove_current_durations
                 or (
@@ -627,8 +683,11 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         record = self.store.records.get(record_id)
         if record is None or record.revision != revision or not record.enabled or record.paused:
             return
-        if not await self._async_authorize_occurrence(record, revision):
+        observer = self._runtimes.get(record_id) if trigger.get("type") != "manual" else None
+        authorized = await self._async_authorize_callback(record, revision, observer)
+        if authorized is None:
             return
+        revision = authorized
 
         final_trigger = trigger
         if trigger.get("type") != "manual" and record.definition.get("match", "any") != "any":

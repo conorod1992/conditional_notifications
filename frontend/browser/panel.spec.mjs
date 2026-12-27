@@ -920,6 +920,10 @@ test("admin can explicitly request ownership during quarantine repair", async ({
   page,
 }) => {
   await boot(page, {
+    deliveryDefaults: {
+      persistent_notification: false,
+      notify_services: ["mobile_app_phone"],
+    },
     quarantined: [
       {
         id: "orphan",
@@ -932,6 +936,10 @@ test("admin can explicitly request ownership during quarantine repair", async ({
   await page.getByText("1 notification(s) need repair").click();
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Repair as my own" }).click();
+  const preview = await page.evaluate(() =>
+    window.panel.preview(window.panel.editor.definition),
+  );
+  expect(preview.destinations).toContain("mobile_app_phone");
   await page.locator("#save-editor").click();
   expect(
     await page.evaluate(() =>

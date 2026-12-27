@@ -1655,7 +1655,7 @@ async def test_scheduled_start_updates_subscribers_without_waiting_for_a_trigger
     core.async_deliver.assert_not_awaited()
 
 
-async def test_repair_never_persists_both_the_original_and_live_record(manager):
+async def test_repair_never_persists_both_the_original_and_live_record(manager, monkeypatch):
     record = await create(manager)
     broken = record.as_dict()
     await manager.async_delete(record)
@@ -1672,9 +1672,18 @@ async def test_repair_never_persists_both_the_original_and_live_record(manager):
         return OK
 
     core.async_deliver.side_effect = hold
+    # The deadline is valid at submission but passes before attachment.
+    deadline = dt_util.now() + timedelta(hours=1)
+    prepare = manager._async_prepare_runtime
+
+    async def at_deadline(*args, **kwargs):
+        monkeypatch.setattr(dt_util, "now", lambda: deadline)
+        return await prepare(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_async_prepare_runtime", at_deadline)
     definition = {
         **record.definition,
-        "expires_at": (dt_util.now() - timedelta(hours=1)).isoformat(),
+        "expires_at": deadline.isoformat(),
         "notify_on_expiry": True,
     }
     task = asyncio.create_task(manager.async_recover(record.id, definition, "admin", True))
@@ -2960,3 +2969,190 @@ async def test_warning_checks_only_visible_entities_and_omits_elapsed_cooldown(m
     manager.hass.states.async_set("sensor.present", "on")
     result = await _with_entity_warnings(manager.hass, result, "user")
     assert result["warnings"] == ["Check entity IDs that are not currently loaded: sensor.typo"]
+
+
+@pytest.mark.parametrize("event", ["trigger", "resolve", "expire"])
+@pytest.mark.parametrize("replace_observer", [False, True])
+async def test_callback_queued_during_edit(manager, monkeypatch, event, replace_observer):
+    r = await create(
+        manager, resolve_when=DOOR, expires_at=(dt_util.now() + timedelta(days=1)).isoformat()
+    )
+    if event == "resolve":
+        await manager.async_trigger_now(r)
+    validate = manager._async_validate_definition_for_owner
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args):
+        entered.set()
+        await release.wait()
+        return await validate(*args)
+
+    monkeypatch.setattr(manager, "_async_validate_definition_for_owner", hold)
+    changes = {"title": "New"}
+    if replace_observer:
+        changes["triggers"] = [{"type": "named", "trigger_id": "replacement"}]
+    edit = asyncio.create_task(manager.async_update(r, changes))
+    await entered.wait()
+    context = {"type": "named", "trigger_index": 0}
+    callback = manager._async_trigger if event == "trigger" else manager._async_resolve
+    operation = (
+        manager._async_expire(r.id, r.revision)
+        if event == "expire"
+        else callback(r.id, r.revision, context)
+    )
+    waiting = asyncio.create_task(operation)
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    release.set()
+    await edit
+    await waiting
+    if replace_observer:
+        assert r.notification_count == 0 and r.status == "watching"
+    elif event == "expire":
+        assert r.status == "expired"
+    elif event == "resolve":
+        assert not r.active_occurrence
+    else:
+        assert r.notification_count == 1 and core.async_deliver.await_args.args[2] == "New"
+
+
+@pytest.mark.parametrize("new_edge", [False, True])
+async def test_correlated_duration_reload_keeps_all_matches(manager, new_edge):
+    r = await create(
+        manager, triggers=[{**DOOR, "for": 60}, SIGNAL], match="all_within", match_window=30
+    )
+    manager.hass.states.async_set("binary_sensor.door", "on")
+    await manager._async_trigger(
+        r.id,
+        r.revision,
+        {"type": "state", "trigger_index": 0, "timestamp": dt_util.now().isoformat()},
+    )
+    if new_edge:
+        manager.hass.states.async_set("binary_sensor.door", "off")
+        manager.hass.states.async_set("binary_sensor.door", "on")
+        await manager.hass.async_block_till_done()
+    await manager._async_trigger(r.id, r.revision, {"type": "named", "trigger_index": 1})
+    assert r.notification_count == 1
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert (0 in manager._runtimes[r.id]._duration) is new_edge
+
+
+async def test_repair_rejects_an_elapsed_deadline_before_activation(manager):
+    r = await create(manager)
+    item = r.as_dict()
+    await manager.async_delete(r)
+    manager.store.invalid_records.append(item)
+    edited = {
+        **r.definition,
+        "expires_at": (dt_util.now() - timedelta(minutes=1)).isoformat(),
+        "notify_on_expiry": True,
+    }
+    with pytest.raises(DefinitionError, match="future"):
+        await manager.async_recover(r.id, edited, "admin", True)
+    assert manager.store.invalid_records == [item] and r.id not in manager.store.records
+    core.async_deliver.assert_not_awaited()
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("attribute", [False, True])
+async def test_duration_reloads_follow_continuous_predicate(
+    manager, monkeypatch, native, attribute
+):
+    entity = "sensor.duration"
+    timers = []
+
+    def capture(_hass, _delay, callback):
+        timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", capture
+    )
+
+    def set_value(value, flag="on"):
+        manager.hass.states.async_set(entity, str(value), {"flag": flag})
+
+    set_value(11)
+    definition = {
+        "entity_id": entity,
+        "for": 60,
+        "trigger" if native else "type": "state" if attribute else "numeric_state",
+    }
+    definition.update({"attribute": "flag", "to": "on"} if attribute else {"above": 10})
+    r = await create(manager, triggers=[definition])
+    await manager._async_trigger(
+        r.id,
+        r.revision,
+        {
+            "type": "state" if attribute else "numeric_state",
+            "trigger_index": 0,
+            "entity_id": entity,
+        },
+    )
+    assert r.notification_count == 1
+    set_value(12)
+    await manager.hass.async_block_till_done()
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert not manager._runtimes[r.id]._duration
+    set_value(9, "off")
+    set_value(13)
+    await manager.hass.async_block_till_done()
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert 0 in manager._runtimes[r.id]._duration
+
+
+@pytest.mark.parametrize("success", [True, False])
+async def test_numeric_continuity_during_provider_call(manager, success):
+    entity = "sensor.inflight"
+    manager.hass.states.async_set(entity, "11")
+    r = await create(
+        manager, triggers=[{"type": "numeric_state", "entity_id": entity, "above": 10, "for": 60}]
+    )
+
+    async def hold(*args, **kwargs):
+        manager.hass.states.async_set(entity, "12")
+        await asyncio.sleep(0)
+        return [{"channel": "local", "success": success}]
+
+    core.async_deliver.side_effect = hold
+    await manager._async_trigger(
+        r.id, r.revision, {"type": "numeric_state", "trigger_index": 0, "entity_id": entity}
+    )
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert (0 in manager._runtimes[r.id]._duration) is not success
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_edit_during_callback_permission_lookup(manager, monkeypatch, revoke):
+    ordinary_user(manager)
+    r = await create(manager, "owner", triggers=[DOOR])
+    check = manager._async_check_observation_access
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+        await check(*args)
+
+    monkeypatch.setattr(manager, "_async_check_observation_access", hold)
+    waiting = asyncio.create_task(
+        manager._async_trigger(r.id, r.revision, {"type": "state", "trigger_index": 0})
+    )
+    await asyncio.wait_for(started.wait(), 3)
+    try:
+        await manager.async_update(r, {"title": "Updated"})
+        if revoke:
+            manager.hass.auth.async_get_user.return_value = None
+    finally:
+        release.set()
+        await waiting
+    if revoke:
+        assert r.status == "error" and not r.enabled
+        core.async_deliver.assert_not_awaited()
+    else:
+        assert r.notification_count == 1 and core.async_deliver.await_args.args[2] == "Updated"

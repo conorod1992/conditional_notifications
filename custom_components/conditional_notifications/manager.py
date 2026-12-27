@@ -156,6 +156,29 @@ class NotificationManager:
         """Check the live revision and let the owner-aware manager recheck access."""
         return self._revision_live(record, revision)
 
+    def _observer_revision(
+        self, record_id: str, revision: int, observer: RuntimeSubscriptions | None
+    ) -> int:
+        """Follow presentation edits only while the same listener remains installed."""
+        if (
+            observer is not None
+            and self._runtimes.get(record_id) is observer
+            and not observer.cancelled
+        ):
+            return observer.revision
+        return revision
+
+    async def _async_authorize_callback(
+        self, record: NotificationRecord, revision: int, observer: RuntimeSubscriptions | None
+    ) -> int | None:
+        """A cosmetic edit can land while HA is looking up the owner's permissions."""
+        while not await self._async_authorize_occurrence(record, revision):
+            current = self._observer_revision(record.id, revision, observer)
+            if current == revision:
+                return None
+            revision = current
+        return revision
+
     def _clear_delivery_state(self, record_id: str) -> list[asyncio.Task[Any]]:
         keys = [key for key in self._delivery_store() if key[0] == record_id]
         tasks: list[asyncio.Task[Any]] = []
@@ -1234,7 +1257,7 @@ class NotificationManager:
         record = self.store.records.get(record_id)
         if record is None or not self._revision_live(record, revision):
             return
-        delivery_key = (record_id, revision)
+        observer = self._runtimes.get(record_id) if trigger.get("type") != "manual" else None
         group: DeliveryReservations | None = None
         sequence = 0
         delivered = False
@@ -1243,8 +1266,10 @@ class NotificationManager:
         pending_resolution: dict[str, Any] | None = None
         try:
             async with self._lock(record_id):
+                revision = self._observer_revision(record_id, revision, observer)
                 if not self._revision_live(record, revision) or not record.enabled or record.paused:
                     return
+                delivery_key = (record_id, revision)
                 now = dt_util.now()
                 if not record.is_temporally_active(now) or record.status in {
                     "expired",
@@ -1292,15 +1317,9 @@ class NotificationManager:
                 group = self._delivery_store().setdefault(
                     delivery_key, DeliveryReservations(record.last_accepted_at)
                 )
-                index = trigger.get("trigger_index")
-                duration_key = (
-                    str(index)
-                    if isinstance(index, int)
-                    and 0 <= index < len(record.definition["triggers"])
-                    and record.definition["triggers"][index].get("for")
-                    else None
+                sequence = group.reserve(
+                    record, now.isoformat(), group.duration_proofs(record, trigger, now)
                 )
-                sequence = group.reserve(record, now.isoformat(), duration_key)
                 record.qualifying_match_seen = True
                 record.last_ignored_reason = None
                 runtime = self._runtimes.get(record.id)
@@ -1587,9 +1606,13 @@ class NotificationManager:
         inflight = (record_id, revision)
         reservation = self._delivery_store().get(inflight)
         occurrence = record.notification_count
-        if not await self._async_authorize_occurrence(record, revision):
+        observer = self._runtimes.get(record_id)
+        authorized = await self._async_authorize_callback(record, revision, observer)
+        if authorized is None:
             return
         async with self._lock(record_id):
+            revision = self._observer_revision(record_id, authorized, observer)
+            inflight = (record_id, revision)
             if (
                 not self._revision_live(record, revision)
                 or not record.active_occurrence
@@ -1703,17 +1726,22 @@ class NotificationManager:
         record = self.store.records.get(record_id)
         if record is None or not self._revision_live(record, revision):
             return
+        observer = self._runtimes.get(record_id)
         if (
             record.enabled
             and not record.paused
+            and record.status != "retrying"
             and record.definition.get("notify_on_expiry")
             and not record.qualifying_match_seen
             and not record.expiry_handled()
-            and not await self._async_authorize_occurrence(record, revision)
         ):
-            return
+            authorized = await self._async_authorize_callback(record, revision, observer)
+            if authorized is None:
+                return
+            revision = authorized
         should_notify = False
         async with self._lock(record_id):
+            revision = self._observer_revision(record_id, revision, observer)
             if (
                 not self._revision_live(record, revision)
                 or record.status == "expired"

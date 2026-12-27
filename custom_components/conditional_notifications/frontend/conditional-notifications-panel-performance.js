@@ -154,7 +154,11 @@ class ConditionalNotificationsPanel extends BasePanel {
   preview(definition) {
     const preview = super.preview(definition);
     if (this.editor?.definition === definition) {
-      const ownerId = this.editor.original?.owner_id;
+      // Adoption validates and dispatches with the administrator's privileges.
+      const ownerId =
+        this.editor.recovering && this.editor.original?.takeOwnership
+          ? this.hass?.user?.id
+          : this.editor.original?.owner_id;
       const canUseServices =
         ownerId === null ||
         (this.hass?.user?.is_admin &&

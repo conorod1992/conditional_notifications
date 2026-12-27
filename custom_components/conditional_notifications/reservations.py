@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
-from .models import NotificationRecord
+from homeassistant.util import dt as dt_util
+
+from .models import NotificationRecord, parse_datetime
 from .snapshots import runtime_snapshot
 
 
@@ -21,7 +24,7 @@ class DeliveryReservations:
 
     confirmed_at: str | None
     pending: dict[int, tuple[str, asyncio.Task[Any] | None]] = field(default_factory=dict)
-    _durations: dict[int, str] = field(default_factory=dict)
+    _durations: dict[int, dict[str, str]] = field(default_factory=dict)
     _confirmed_matches: dict[str, str] | None = None
     _sequence: int = 0
     _last_confirmed: int = 0
@@ -32,19 +35,53 @@ class DeliveryReservations:
         """All attempts in this group ended without retaining an occurrence."""
         return not self.pending and not self._last_confirmed
 
+    @staticmethod
+    def duration_proofs(
+        record: NotificationRecord, trigger: dict[str, Any], now: datetime
+    ) -> dict[str, str]:
+        """Checkpoint each duration when it matched, not when the last input arrived."""
+        if trigger.get("type") == "manual":
+            return {}
+        sources = (
+            trigger["matched_triggers"]
+            if record.definition.get("match") == "all_within"
+            else [trigger]
+        )
+        definitions = record.definition["triggers"]
+        proofs = {}
+        for source in sources:
+            index = source.get("trigger_index")
+            if (
+                type(index) is not int
+                or not 0 <= index < len(definitions)
+                or not definitions[index].get("for")
+            ):
+                continue
+            stamp = parse_datetime(source.get("timestamp")) or now
+            proofs[str(index)] = dt_util.as_utc(stamp).isoformat()
+        return proofs
+
     def reserve(
-        self, record: NotificationRecord, accepted_at: str, duration_key: str | None = None
+        self, record: NotificationRecord, accepted_at: str, proofs: dict[str, str] | None = None
     ) -> int:
         self._sequence += 1
         self.pending[self._sequence] = (accepted_at, asyncio.current_task())
-        if duration_key is not None:
+        if proofs:
             if self._confirmed_matches is None:
-                self._confirmed_matches = record.duration_matches
-            self._durations[self._sequence] = duration_key
-            record.duration_matches = {**record.duration_matches, duration_key: accepted_at}
+                self._confirmed_matches = record.duration_matches.copy()
+            self._durations[self._sequence] = proofs
+            record.duration_matches = {**record.duration_matches, **proofs}
         record.notification_count += 1
         record.last_accepted_at = accepted_at
         return self._sequence
+
+    def extend_duration(self, key: str, previous: str, current: str) -> None:
+        """Carry a continuous reading through settlement, including out-of-order failures."""
+        if self._confirmed_matches is None:
+            return
+        for proofs in (self._confirmed_matches, *self._durations.values()):
+            if previous <= proofs.get(key, "") < current:
+                proofs[key] = current
 
     def settle(
         self,
@@ -58,16 +95,15 @@ class DeliveryReservations:
         accepted_at, _ = self.pending.pop(sequence)
         # Keep each continuous match independent of other triggers, including
         # overlapping attempts that settle in reverse order.
-        if (key := self._durations.pop(sequence, None)) is not None:
+        if proofs := self._durations.pop(sequence, None):
             assert self._confirmed_matches is not None
             if keep:
-                self._confirmed_matches = {
-                    **self._confirmed_matches,
-                    key: max(accepted_at, self._confirmed_matches.get(key, "")),
-                }
+                for key, stamp in proofs.items():
+                    self._confirmed_matches[key] = max(stamp, self._confirmed_matches.get(key, ""))
             matches = self._confirmed_matches.copy()
-            for seq, pending_key in self._durations.items():
-                matches[pending_key] = max(matches.get(pending_key, ""), self.pending[seq][0])
+            for pending in self._durations.values():
+                for key, stamp in pending.items():
+                    matches[key] = max(matches.get(key, ""), stamp)
             record.duration_matches = matches
         if results is not None and sequence > self._last_result:
             self._last_result = sequence
