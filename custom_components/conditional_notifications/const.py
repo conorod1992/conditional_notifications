@@ -16,6 +16,7 @@ SIGNAL_CHANGED: Final = f"{DOMAIN}_changed"
 
 DEFAULT_OPTIONS: Final = {
     "panel_enabled": True,
+    "delete_data_on_remove": False,
     "history_retention_days": 30,
     "history_max_records": 500,
     "retain_content": True,

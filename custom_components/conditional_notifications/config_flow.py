@@ -57,6 +57,9 @@ class ConditionalNotificationsOptionsFlow(config_entries.OptionsFlow):
             )
         schema = vol.Schema(
             {
+                vol.Optional(
+                    "delete_data_on_remove", default=options["delete_data_on_remove"]
+                ): BooleanSelector(),
                 vol.Required("panel_enabled", default=options["panel_enabled"]): BooleanSelector(),
                 vol.Required(
                     "persistent_notification",

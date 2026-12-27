@@ -294,7 +294,9 @@ class NotificationRecord:
             accepted_at = parse_datetime(self.last_accepted_at)
             assert accepted_at is not None
             try:
-                next_eligible = (accepted_at + timedelta(seconds=cooldown)).isoformat()
+                eligible = accepted_at + timedelta(seconds=cooldown)
+                if eligible > current:
+                    next_eligible = eligible.isoformat()
             except OverflowError:
                 # Even a valid persisted timestamp can be near datetime.max.
                 next_eligible = None

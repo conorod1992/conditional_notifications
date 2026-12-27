@@ -2857,3 +2857,106 @@ async def test_expiry_dismisses_active_local_alert_according_to_policy(manager, 
     await manager.async_trigger_now(r)
     await manager._async_expire(r.id, r.revision)
     assert dismiss.call_count == int(clear)
+
+
+async def test_condition_burst_is_bounded_and_survives_reload(manager, monkeypatch):
+    other = await create(manager)
+    watch = await create(
+        manager, conditions=[{"type": "state", "entity_id": "sensor.test", "state": "ok"}]
+    )
+    manager.options["retain_content"] = False
+    manager.options["history_max_records"] = 4
+    save = AsyncMock(wraps=manager.store.async_save)
+    monkeypatch.setattr(manager.store, "async_save", save)
+    for _ in range(500):
+        await manager.async_trigger_now(watch)
+    assert save.await_count == 1
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert manager.store.history_for(other.id)
+    rows = [row for row in manager.store.history_for(watch.id) if row["event"] == "ignored"]
+    assert len(rows) == 1
+    details = rows[0]["details"]
+    assert details["rejection_count"] == 500
+    assert details["first_rejected_at"] <= details["last_rejected_at"]
+    assert "conditions" not in details
+
+
+async def test_delete_quarantined_is_scoped_and_restores_on_failed_save(manager, monkeypatch):
+    record = await create(manager)
+    item = {"id": "broken", "owner_id": "owner", "definition": {}}
+    manager.store.invalid_records.append(item)
+    manager.store.invalid_reasons["broken"] = "bad"
+    manager._refresh_repair_issue()
+    issues = ir.async_get(manager.hass)
+    assert issues.async_get_issue(DOMAIN, "watch_attention")
+    with pytest.raises(core.NotFound):
+        await manager.async_delete_quarantined("broken", "other", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager.store, "async_save", AsyncMock(return_value=False))
+        with pytest.raises(HomeAssistantError):
+            await manager.async_delete_quarantined("broken", "owner", False)
+    assert manager.store.invalid_records == [item]
+    assert manager.store.invalid_reasons["broken"] == "bad"
+    await manager.async_delete_quarantined("broken", "owner", False)
+    assert issues.async_get_issue(DOMAIN, "watch_attention") is None
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert not manager.store.invalid_records and record.id in manager.store.records
+
+
+async def test_ownership_repair_requires_deleted_owner_and_explicit_active_admin(manager):
+    r = await create(manager)
+    item = {**r.as_dict(), "owner_id": "former"}
+    await manager.async_delete(r)
+    manager.store.invalid_records.append(item)
+    admin = SimpleNamespace(is_admin=True, is_active=True)
+    users = {"admin": admin, "former": SimpleNamespace(is_admin=False, is_active=False)}
+    manager.hass.auth = SimpleNamespace(async_get_user=AsyncMock(side_effect=users.get))
+    with pytest.raises(DefinitionError):
+        await manager.async_recover(r.id, r.definition, "admin", True, take_ownership=True)
+    with pytest.raises(DefinitionError):
+        await manager.async_recover(r.id, r.definition, "former", False, take_ownership=True)
+    del users["former"]
+    with pytest.raises(DefinitionError):
+        await manager.async_recover(r.id, r.definition, "admin", True)
+    with pytest.raises(DefinitionError):
+        await manager.async_recover(
+            r.id, {**r.definition, "triggers": []}, "admin", True, take_ownership=True
+        )
+    assert manager.store.invalid_records == [item]
+    await manager.async_recover(r.id, r.definition, "admin", True, take_ownership=True)
+    assert not manager.store.invalid_records
+    assert manager.store.records[r.id].owner_id == "admin"
+    assert on_disk(manager)[0]["owner_id"] == "admin"
+
+
+async def test_removal_requires_explicit_purge(manager):
+    r = await create(manager)
+    await manager.async_shutdown()
+    entry = SimpleNamespace(options={})
+    await integration.async_remove_entry(manager.hass, entry)
+    assert on_disk(manager)[0]["id"] == r.id
+    entry.options["delete_data_on_remove"] = True
+    await integration.async_remove_entry(manager.hass, entry)
+    store = NotificationStore(manager.hass)
+    await store.async_load()
+    assert not store.records and not store.history
+
+
+async def test_warning_checks_only_visible_entities_and_omits_elapsed_cooldown(manager):
+    from custom_components.conditional_notifications.llm import _with_entity_warnings
+
+    user = ordinary_user(manager)
+    user.permissions.check_entity = lambda entity, _: entity != "sensor.hidden"
+    r = await create(manager, cooldown=60)
+    now = dt_util.now()
+    r.last_accepted_at = (now - timedelta(seconds=60)).isoformat()
+    result = r.public_dict(now)
+    assert result["next_eligible_at"] is None
+    result["definition"]["triggers"] = [
+        {"entity_id": ["sensor.hidden", "sensor.typo", "sensor.present"]}
+    ]
+    manager.hass.states.async_set("sensor.present", "on")
+    result = await _with_entity_warnings(manager.hass, result, "user")
+    assert result["warnings"] == ["Check entity IDs that are not currently loaded: sensor.typo"]

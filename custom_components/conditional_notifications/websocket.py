@@ -275,6 +275,7 @@ async def ws_quarantine(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{WS_TYPE}/recover",
+        vol.Optional("take_ownership"): bool,
         vol.Required("notification_id"): cv.string,
         vol.Required("definition"): dict,
     }
@@ -291,8 +292,28 @@ async def ws_recover(
                 msg["definition"],
                 connection.user.id,
                 connection.user.is_admin,
+                take_ownership=msg.get("take_ownership", False),
             ),
         )
+    except Exception as err:
+        _send_error(connection, msg["id"], err)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{WS_TYPE}/delete_quarantined",
+        vol.Required("notification_id"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def ws_delete_quarantined(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    try:
+        await _manager(hass).async_delete_quarantined(
+            msg["notification_id"], connection.user.id, connection.user.is_admin
+        )
+        connection.send_result(msg["id"], {"deleted": True})
     except Exception as err:
         _send_error(connection, msg["id"], err)
 
@@ -348,6 +369,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_preferences,
         ws_quarantine,
         ws_recover,
+        ws_delete_quarantined,
         ws_subscribe,
     ):
         websocket_api.async_register_command(hass, command)

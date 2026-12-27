@@ -585,6 +585,9 @@ class ConditionalNotificationsPanel extends BasePanel {
         if (this.editor.recovering) {
           await this.hass.callWS({
             type: "conditional_notifications/recover",
+            ...(this.editor.original?.takeOwnership
+              ? { take_ownership: true }
+              : {}),
             notification_id: this.editor.id,
             definition,
           });

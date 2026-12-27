@@ -119,7 +119,11 @@
             await new Promise((resolve) => {
               window.releaseSave = resolve;
             });
-          if (request.type.endsWith("/recover")) quarantined = [];
+          if (
+            request.type.endsWith("/recover") ||
+            request.type.endsWith("/delete_quarantined")
+          )
+            quarantined = [];
           if (request.action === "test" && testResult) return testResult;
           return {
             id: "saved",

@@ -34,6 +34,12 @@ class ConditionalNotificationsPanel extends BasePanel {
         detail:
           "The expiry deadline has passed, so this notification is no longer watching.",
       };
+    if (record.status === "retrying")
+      return {
+        state: "Retrying",
+        detail:
+          "A trigger could not attach. Home Assistant will retry automatically.",
+      };
     if (record.status === "error")
       return {
         state: "Needs attention",
@@ -259,7 +265,7 @@ class ConditionalNotificationsPanel extends BasePanel {
         <div><span>Occurrences counted</span><strong>${record.notification_count}</strong></div>
         <div><span>Remaining</span><strong>${esc(remaining)}</strong></div>
         <div><span>Last trigger</span><strong>${record.last_trigger_at ? fmt(record.last_trigger_at) : "None yet"}</strong></div>
-        <div><span>Next eligible</span><strong>${record.next_eligible_at ? fmt(record.next_eligible_at) : "Now"}</strong></div>
+        <div><span>Next eligible</span><strong>${record.next_eligible_at && new Date(record.next_eligible_at) > new Date() ? fmt(record.next_eligible_at) : "Now"}</strong></div>
         <div><span>Expires</span><strong>${record.definition.expires_at ? fmt(record.definition.expires_at) : "No expiry"}</strong></div>
         <div><span>Resolution</span><strong>${esc(resolution)}</strong></div>
       </div></section>

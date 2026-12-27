@@ -590,6 +590,56 @@ class ConditionalNotificationsPanel extends BasePanel {
           this.openEditor({ ...item, quarantined: true }),
         );
         row.append(repair);
+        if (
+          this.hass?.user?.is_admin &&
+          item.owner_id &&
+          item.owner_id !== this.hass.user.id
+        ) {
+          const adopt = document.createElement("button");
+          adopt.className = "secondary";
+          adopt.textContent = "Repair as my own";
+          adopt.addEventListener("click", () => {
+            if (
+              window.confirm(
+                "Only watches with deleted owners can be adopted. Review all triggers, templates and delivery targets. Saving runs this watch with your administrator permissions.",
+              )
+            ) {
+              this.openEditor({
+                ...item,
+                quarantined: true,
+                takeOwnership: true,
+              });
+            }
+          });
+          row.append(adopt);
+        }
+        const remove = document.createElement("button");
+        remove.className = "secondary";
+        remove.textContent = "Delete quarantined watch";
+        remove.addEventListener("click", async () => {
+          if (
+            !window.confirm(
+              `Permanently delete the quarantined watch "${item.name}"? This cannot be undone.`,
+            )
+          )
+            return;
+          const session = this.hass.connection;
+          remove.disabled = true;
+          try {
+            await this.hass.callWS({
+              type: `${WS}/delete_quarantined`,
+              notification_id: item.id,
+            });
+            if (session === this.hass?.connection)
+              await this.loadPanelMetadata();
+          } catch (error) {
+            if (session === this.hass?.connection)
+              this.showToast(errorMessage(error));
+          } finally {
+            remove.disabled = false;
+          }
+        });
+        row.append(remove);
         warning.append(row);
       }
       root.querySelector("main")?.prepend(warning);

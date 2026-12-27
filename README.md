@@ -536,6 +536,7 @@ Conditional Notifications provides Home Assistant actions under the `conditional
 - `delete`
 - `pause`
 - `resume`
+- `rearm`
 - `enable`
 - `disable`
 - `duplicate`
@@ -626,7 +627,7 @@ History is bounded by both age and a maximum record count. Age retention is also
 
 Use **Inactive** to find watches that need attention. **Enable** resumes a disabled watch after a permissions or configuration problem has been corrected. It keeps the count and any pending resolution. Once a watch has used its last slot and finished resolving, use **Re-arm** in Details to start a fresh cycle. Edit an expired watch's deadline to start watching again.
 
-The optional `sensor.conditional_notifications_active` entity contains only small summary information. Conditional notification definitions are not stored in that entity's attributes or written into Recorder rows.
+The optional **Active** sensor (often `sensor.active` on a fresh install, check the integration’s Entities page for its assigned ID) contains only small summary information. Conditional notification definitions are not stored in that entity's attributes or written into Recorder rows.
 
 ## Multiple users and security
 
@@ -689,7 +690,19 @@ Reload the integration if necessary.
 
 ### A notification disappeared after reload
 
-The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. If a damaged field needs a new format, the editor shows the original value for comparison. Review the changes and correct or remove any incomplete rows before saving. A successful repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
+The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. If a damaged field needs a new format, the editor shows the original value for comparison. Review the changes and correct or remove any incomplete rows before saving. A standard repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
+
+An owner or administrator can permanently delete a quarantined watch after confirmation. Its history follows the normal retention settings. If the owner account was deleted, an active administrator can choose **Repair as my own**. Carefully review the templates, triggers and destinations before saving because the repaired definition will run with your permissions. An existing account, including an inactive one, cannot be replaced this way. Home Assistant Repairs flags quarantined watches and repeated attachment failures without listing private watch details.
+
+The panel and voice tools warn about explicit entity IDs that are not visible or have not loaded. This does not block saving. Check the ID if the entity remains missing after startup.
+
+Repeated condition failures for the same watch are grouped into one history entry with a count, first and last times, and the most recent condition results if content retention is enabled. The first rejection is saved immediately. Further updates in the same burst are saved at most once per five seconds unless another change flushes the store.
+
+### Removing the integration
+
+Reloads and restarts keep watches and history. By default, removing and re-adding the integration also restores stored watches, which can resume sending. To erase the integration’s stored watches, quarantined definitions and history, enable **Permanently delete all saved watches and history when removing this integration** in its options before removing it. Existing Home Assistant backups are unaffected.
+
+After upgrading, refresh any open panel tabs so they load the new version of all panel modules.
 
 Malformed trigger or condition entries remain visible as incomplete fields that require correction. If delivery settings were malformed, compare the original values shown in the editor with the corrected destinations and confirm that you have reviewed them. The editor holds its submitted values while a save is pending.
 

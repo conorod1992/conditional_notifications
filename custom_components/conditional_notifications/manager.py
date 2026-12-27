@@ -292,7 +292,14 @@ class NotificationManager:
     ) -> None:
         if details and not self.options.get("retain_content", True):
             # Trigger attributes and provider errors can contain the message too.
-            summary_fields = ("phase", "occurrence", "runtime_reset")
+            summary_fields = (
+                "phase",
+                "occurrence",
+                "runtime_reset",
+                "rejection_count",
+                "first_rejected_at",
+                "last_rejected_at",
+            )
             details = {key: details[key] for key in summary_fields if key in details}
         self.store.add_history(
             HistoryItem.create(
@@ -1175,6 +1182,41 @@ class NotificationManager:
                 )
                 return
 
+    def _record_condition_rejection(
+        self, record: NotificationRecord, results: Any, now: datetime
+    ) -> None:
+        """Replace the latest consecutive rejection so the cursor and sample stay fresh."""
+        count = 1
+        first = now.isoformat()
+        history = self.store.history
+        for index in range(len(history) - 1, -1, -1):
+            entry = history[index]
+            if entry.notification_id != record.id:
+                continue
+            if (
+                entry.owner_id == record.owner_id
+                and entry.event == "ignored"
+                and record.last_ignored_reason == "A condition did not pass"
+                and type(entry.details.get("rejection_count")) is int
+                and isinstance(entry.details.get("first_rejected_at"), str)
+            ):
+                first = entry.details["first_rejected_at"]
+                count += entry.details["rejection_count"]
+                history.pop(index)
+            break
+        summary = "Trigger ignored because a condition did not pass"
+        self._add_history(
+            record,
+            "ignored",
+            summary if count == 1 else f"{summary} ({count} times)",
+            {
+                "conditions": results,
+                "rejection_count": count,
+                "first_rejected_at": first,
+                "last_rejected_at": now.isoformat(),
+            },
+        )
+
     async def _async_persist_ignored(self, record: NotificationRecord, reason: str) -> None:
         record.last_ignored_reason = reason
         await self.store.async_save()
@@ -1243,15 +1285,8 @@ class NotificationManager:
                     self.hass, record.definition.get("conditions", []), now
                 )
                 if not conditions_passed:
-                    record.last_ignored_reason = "A condition did not pass"
-                    self._add_history(
-                        record,
-                        "ignored",
-                        "Trigger ignored because a condition did not pass",
-                        {"conditions": condition_results},
-                    )
-                    await self.store.async_save()
-                    self._broadcast("ignored", record, record.id)
+                    self._record_condition_rejection(record, condition_results, now)
+                    await self._async_persist_ignored(record, "A condition did not pass")
                     return
                 record.last_trigger_at = now.isoformat()
                 group = self._delivery_store().setdefault(

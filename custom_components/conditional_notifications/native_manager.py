@@ -9,11 +9,13 @@ from typing import Any
 
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from .conditions import is_unknown_state, state_value
+from .const import DOMAIN
 from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificationManager
 from .manager import NotFound, NotificationManager
 from .models import NotificationRecord, parse_datetime, utc_iso
@@ -141,6 +143,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                     record.id,
                     err,
                 )
+        self._refresh_repair_issue()
         if needs_save:
             await self.store.async_save()
 
@@ -173,23 +176,92 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if is_admin or (user_id is not None and item.get("owner_id") == user_id)
         ]
 
-    async def async_recover(
-        self, record_id: str, definition: dict[str, Any], user_id: str | None, is_admin: bool
-    ) -> dict[str, Any]:
-        """Repair a quarantined watch, preserving its ID and original ownership."""
-        async with self._lock(f"quarantine:{record_id}"):
-            item = next(
-                (item for item in self.store.invalid_records if item.get("id") == record_id), None
+    def _refresh_repair_issue(self) -> None:
+        """One anonymous issue, without disclosing names or entity IDs."""
+        needed = bool(self.store.invalid_records) or any(
+            runtime.retry_delay >= 20 for runtime in self._runtimes.values()
+        )
+        if needed == getattr(self, "_repair_issue", False):
+            return
+        self._repair_issue = needed
+        if needed:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                "watch_attention",
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="watch_attention",
             )
-            if item is None or not (
-                is_admin or (user_id is not None and item.get("owner_id") == user_id)
-            ):
-                raise NotFound("Quarantined notification was not found")
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, "watch_attention")
+
+    def _broadcast(self, event: str, record: NotificationRecord | None, record_id: str) -> None:
+        if getattr(self, "_repair_issue", False):
+            self._refresh_repair_issue()
+        super()._broadcast(event, record, record_id)
+
+    def _quarantined_item(
+        self, record_id: str, user_id: str | None, is_admin: bool
+    ) -> dict[str, Any]:
+        self.require_available()
+        item = next(
+            (item for item in self.store.invalid_records if item.get("id") == record_id), None
+        )
+        if item is None or not (
+            is_admin or (user_id is not None and item.get("owner_id") == user_id)
+        ):
+            raise NotFound("Quarantined notification was not found")
+        return item
+
+    async def async_delete_quarantined(
+        self, record_id: str, user_id: str | None, is_admin: bool
+    ) -> None:
+        """Only remove the selected invalid record. History follows retention."""
+        async with self._lock(f"quarantine:{record_id}"):
+            item = self._quarantined_item(record_id, user_id, is_admin)
+            self.store.invalid_records.remove(item)
+            reason = self.store.invalid_reasons.pop(record_id, None)
+            try:
+                if await self.store.async_save() is False:
+                    raise HomeAssistantError("Could not save the deletion")
+            except BaseException:
+                self.store.invalid_records.append(item)
+                if reason is not None:
+                    self.store.invalid_reasons[record_id] = reason
+                await self._async_save_published()
+                raise
+            self._refresh_repair_issue()
+            self.broadcast_reload()
+
+    async def async_recover(
+        self,
+        record_id: str,
+        definition: dict[str, Any],
+        user_id: str | None,
+        is_admin: bool,
+        *,
+        take_ownership: bool = False,
+    ) -> dict[str, Any]:
+        """Keep the original owner unless an active admin explicitly adopts an orphan."""
+        async with self._lock(f"quarantine:{record_id}"):
+            item = self._quarantined_item(record_id, user_id, is_admin)
             if record_id in self.store.records:
                 raise DefinitionError("id", "a live record already uses this ID")
             owner_id = item.get("owner_id")
             if owner_id is not None and (not isinstance(owner_id, str) or not owner_id.strip()):
                 raise DefinitionError("owner_id", "cannot restore a watch with an invalid owner")
+            if take_ownership:
+                admin = (
+                    await self.hass.auth.async_get_user(user_id) if is_admin and user_id else None
+                )
+                if admin is None or not admin.is_admin or not admin.is_active:
+                    raise DefinitionError(
+                        "owner_id", "only an active administrator can take ownership"
+                    )
+                if owner_id is None or await self.hass.auth.async_get_user(owner_id) is not None:
+                    raise DefinitionError("owner_id", "only a deleted user's watch can be adopted")
+                owner_id = user_id
             normalized = await self._async_validate_definition_for_owner(definition, owner_id)
             validate_service_targets(normalized)
             record = NotificationRecord.create(normalized, owner_id)
@@ -225,6 +297,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 record, "recovered", "Quarantined notification repaired; progress reset"
             )
             cancelled = await self._async_save_published()
+        self._refresh_repair_issue()
         if self.store.records.get(record_id) is record:
             self._broadcast("recovered", record, record.id)
         if cancelled is not None:
@@ -236,6 +309,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             unsubscribe()
             self._retention_unsubscribe = None
         await super().async_shutdown(save=save)
+        if getattr(self, "_repair_issue", False):
+            ir.async_delete_issue(self.hass, DOMAIN, "watch_attention")
+            self._repair_issue = False
 
     async def _async_prepare_runtime(
         self, candidate: NotificationRecord, *, allow_current: bool = False
@@ -410,6 +486,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 self._runtimes[record.id] = retry
                 retry.retry_delay = min(300, max(5, delay * 2))
                 record.status = "retrying"
+                self._refresh_repair_issue()
                 if not delay:
                     _LOGGER.warning("Will retry attaching watch %s: %s", record.id, err)
                 if not await self._async_setup_window(record, retry):
@@ -429,6 +506,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 return
             if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
                 return
+            self._refresh_repair_issue()
             if record.status == "retrying":
                 record.status = "active" if record.active_occurrence else "watching"
                 await self.store.async_save()
