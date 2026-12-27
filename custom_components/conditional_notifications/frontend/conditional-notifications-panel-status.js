@@ -106,6 +106,9 @@ class ConditionalNotificationsPanel extends BasePanel {
     const rows = Array.isArray(results) ? results : [];
     if (!rows.length) return "No delivery attempt has been recorded yet.";
     const successes = rows.filter((item) => item.success).length;
+    const uncertain = rows.filter((item) => item.uncertain).length;
+    if (uncertain)
+      return `${successes} of ${rows.length} confirmed. ${uncertain} timed out.`;
     if (rows.length === 1)
       return successes ? "Delivery succeeded." : "Delivery failed.";
     if (successes === rows.length)
@@ -185,6 +188,9 @@ class ConditionalNotificationsPanel extends BasePanel {
   }
 
   renderCard(record) {
+    const warning = record.last_delivery?.some((item) => !item.success)
+      ? this.deliverySummary(record.last_delivery)
+      : "";
     const trigger = this.preview(record.definition).watching;
     const eligibility = this.eligibilitySummary(record);
     const id = esc(record.id);
@@ -192,8 +198,9 @@ class ConditionalNotificationsPanel extends BasePanel {
     return `<article class="card status-card" tabindex="0" data-details-card="${id}" aria-label="View details for ${esc(record.name)}">
       <div class="card-top"><div class="status-icon ${esc(record.status)}">●</div>
       <div class="grow"><h3>${esc(record.name)}</h3><p>${esc(trigger)}</p></div><span class="badge">${esc(record.status)}</span></div>
-      <div class="meta"><span>🔔 ${esc(record.notification_count)} sent${Number.isInteger(record.remaining_notifications) ? ` · ${esc(record.remaining_notifications)} remaining` : ""}</span>
+      <div class="meta"><span>🔔 ${esc(record.notification_count)} occurrences${Number.isInteger(record.remaining_notifications) ? ` · ${esc(record.remaining_notifications)} remaining` : ""}</span>
       <span>◷ ${esc(eligibility.state)}</span>
+      ${warning ? `<span>⚠ ${esc(warning)}</span>` : ""}
       ${record.owner_id === null ? `<span>${manage ? "Shared" : "Shared · read only"}</span>` : ""}
       ${record.definition.expires_at ? `<span>⌛ ${fmt(record.definition.expires_at)}</span>` : ""}
       ${record.last_ignored_reason ? `<span>ⓘ ${esc(record.last_ignored_reason)}</span>` : ""}</div>
@@ -249,7 +256,7 @@ class ConditionalNotificationsPanel extends BasePanel {
       <section class="health ${eligibility.state.toLowerCase().replaceAll(" ", "-")}"><div><span class="eyebrow">Current eligibility</span><h3>${esc(eligibility.state)}</h3><p>${esc(eligibility.detail)}</p></div><span class="badge">${esc(record.status)}</span></section>
 
       <section><h3>At a glance</h3><div class="detail-grid">
-        <div><span>Notifications sent</span><strong>${record.notification_count}</strong></div>
+        <div><span>Occurrences counted</span><strong>${record.notification_count}</strong></div>
         <div><span>Remaining</span><strong>${esc(remaining)}</strong></div>
         <div><span>Last trigger</span><strong>${record.last_trigger_at ? fmt(record.last_trigger_at) : "None yet"}</strong></div>
         <div><span>Next eligible</span><strong>${record.next_eligible_at ? fmt(record.next_eligible_at) : "Now"}</strong></div>

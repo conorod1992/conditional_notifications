@@ -305,6 +305,7 @@ async def test_delivery_provider_call_times_out(monkeypatch) -> None:
         0.01,
     )
     hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
         services=SimpleNamespace(async_call=never_returns),
     )
     record = SimpleNamespace(

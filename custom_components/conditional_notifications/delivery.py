@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import Any
 
 from homeassistant.components import persistent_notification
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers.template import Template, TemplateError
 from homeassistant.util import dt as dt_util
@@ -128,6 +129,14 @@ async def _delivery_identity(
     return Context(user_id=owner_id), bool(user.is_admin)
 
 
+def _provider_failure(channel: str, err: Exception) -> dict[str, Any]:
+    result: dict[str, Any] = {"channel": channel, "success": False, "error": _error_text(err)}
+    if isinstance(err, TimeoutError):
+        result["uncertain"] = True
+        result["error"] += ". Delivery could not be confirmed."
+    return result
+
+
 def _error_text(err: Exception) -> str:
     if isinstance(err, TimeoutError):
         return f"Timed out after {DELIVERY_TIMEOUT_SECONDS} seconds"
@@ -190,6 +199,15 @@ async def async_deliver(
     async def deliver_notify_entity(entity_id: str) -> dict[str, Any]:
         if skipped := obsolete(entity_id):
             return skipped
+        state = hass.states.get(entity_id)
+        # HA can silently skip unavailable entities. Notify entities without
+        # a previous send can legitimately have an unknown state.
+        if state is None or state.state == STATE_UNAVAILABLE:
+            return {
+                "channel": entity_id,
+                "success": False,
+                "error": "Target missing or unavailable",
+            }
         try:
             await _async_service_call(
                 hass,
@@ -201,11 +219,20 @@ async def async_deliver(
             )
             return {"channel": entity_id, "success": True}
         except Exception as err:
-            return {"channel": entity_id, "success": False, "error": _error_text(err)}
+            return _provider_failure(entity_id, err)
 
     async def deliver_assist_satellite(entity_id: str) -> dict[str, Any]:
         if skipped := obsolete(entity_id):
             return skipped
+        state = hass.states.get(entity_id)
+        # HA can silently skip unavailable entities. Notify entities without
+        # a previous send can legitimately have an unknown state.
+        if state is None or state.state == STATE_UNAVAILABLE:
+            return {
+                "channel": entity_id,
+                "success": False,
+                "error": "Target missing or unavailable",
+            }
         try:
             await _async_service_call(
                 hass,
@@ -217,7 +244,7 @@ async def async_deliver(
             )
             return {"channel": entity_id, "success": True}
         except Exception as err:
-            return {"channel": entity_id, "success": False, "error": _error_text(err)}
+            return _provider_failure(entity_id, err)
 
     async def deliver_notify_service(service: str) -> dict[str, Any]:
         if skipped := obsolete(service):
@@ -241,7 +268,7 @@ async def async_deliver(
             )
             return {"channel": f"notify.{service_name}", "success": True}
         except Exception as err:
-            return {"channel": service, "success": False, "error": _error_text(err)}
+            return _provider_failure(service, err)
 
     tasks = [
         *(deliver_notify_entity(entity_id) for entity_id in delivery.get("notify_entities", [])),

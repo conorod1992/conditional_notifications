@@ -15,7 +15,7 @@ from custom_components import conditional_notifications as integration
 from custom_components.conditional_notifications import delivery
 from custom_components.conditional_notifications import manager as core
 from custom_components.conditional_notifications.const import DOMAIN
-from custom_components.conditional_notifications.llm import ActionTool
+from custom_components.conditional_notifications.llm import ActionTool, CreateTool
 from custom_components.conditional_notifications.models import NotificationRecord
 from custom_components.conditional_notifications.optimized_manager import (
     LifecycleNotificationManager,
@@ -650,6 +650,7 @@ async def test_cancelled_final_write_after_failure_does_not_double_rollback(mana
 
 
 async def test_interrupted_real_channels_preserve_reservation(manager, monkeypatch):
+    manager.hass.states.async_set("notify.phone", "unknown")
     record = await create(
         manager,
         repeat_policy="once",
@@ -1836,6 +1837,8 @@ async def test_concurrent_notify_targets_have_independent_ha_service_events(mana
     manager.hass.services.async_register("notify", "send_message", receive)
     remove = manager.hass.bus.async_listen("call_service", observe)
     targets = ["notify.kitchen", "notify.hall"]
+    for target in targets:
+        manager.hass.states.async_set(target, "unknown")
     try:
         record = await create(manager, delivery={"use_defaults": False, "notify_entities": targets})
         result = await delivery.async_deliver(manager.hass, record, "Alert", "Lab", {})
@@ -2609,3 +2612,68 @@ async def test_expiry_during_resolution_save_preserves_the_cleanup_policy(
     if clear:
         dismiss.assert_called_once_with(manager.hass, record.id)
     assert core.async_deliver.await_count == 1
+
+
+@pytest.mark.parametrize("target", ["notify.phone", "assist_satellite.room"])
+async def test_unavailable_target_releases_slot_and_unknown_can_send(manager, monkeypatch, target):
+    key = "notify_entities" if target.startswith("notify.") else "assist_satellites"
+    record = await create(
+        manager, repeat_policy="once", delivery={"use_defaults": False, key: [target]}
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(core, "async_deliver", delivery.async_deliver)
+    monkeypatch.setattr(delivery, "_async_service_call", send)
+    for state in (None, "unavailable", "unknown"):
+        if state:
+            manager.hass.states.async_set(target, state)
+        await manager.async_trigger_now(record)
+        assert record.notification_count == send.await_count == int(state == "unknown")
+        assert record.last_delivery[0]["success"] == (state == "unknown")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_timeout_keeps_one_shot_slot_without_replaying_channels(manager, monkeypatch, mixed):
+    record = await create(
+        manager,
+        repeat_policy="once",
+        delivery={
+            "use_defaults": False,
+            "persistent_notification": mixed,
+            "notify_services": ["mobile_app_lab"],
+        },
+    )
+    send = AsyncMock(side_effect=TimeoutError())
+    post = Mock()
+    monkeypatch.setattr(core, "async_deliver", delivery.async_deliver)
+    monkeypatch.setattr(delivery, "_async_service_call", send)
+    monkeypatch.setattr(delivery.persistent_notification, "async_create", post)
+    for _ in range(2):
+        await manager.async_trigger_now(record)
+    assert record.last_delivery[-1]["uncertain"] and not record.last_delivery[-1]["success"]
+    assert send.await_count == 1 and post.call_count == int(mixed)
+    assert record.notification_count == on_disk(manager)[0]["notification_count"] == 1
+    assert not record.enabled
+    assert manager.store.history[-1].event == (
+        "notification_sent" if mixed else "delivery_interrupted"
+    )
+
+
+async def test_bad_voice_date_returns_correctable_tool_error(manager):
+    tool = CreateTool(manager)
+    definition = dict(
+        name="Door",
+        title="Door",
+        message="Open",
+        triggers=[SIGNAL],
+        expires_at="2032-01-02T03:04:05",
+    )
+    result = await tool.async_call(
+        manager.hass,
+        llm.ToolInput(tool_name=tool.name, tool_args={"definition": definition}),
+        SimpleNamespace(context=None),
+    )
+    if hasattr(llm, "ToolResult"):
+        assert result.error
+        result = result.data
+    assert result["error"] == "invalid_definition" and result["field"] == "expires_at"
+    assert not manager.store.records

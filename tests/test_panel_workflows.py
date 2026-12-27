@@ -274,6 +274,8 @@ async def test_duplicate_delivery_targets_are_collapsed(manager, monkeypatch):
     )
     send = AsyncMock()
     monkeypatch.setattr(delivery, "_async_service_call", send)
+    for target in ("notify.kitchen", "assist_satellite.room"):
+        manager.hass.states.async_set(target, "unknown")
     results = await delivery.async_deliver(manager.hass, record, "Door", "Open", {})
     assert send.await_count == 3
     assert {row["channel"] for row in results} == {

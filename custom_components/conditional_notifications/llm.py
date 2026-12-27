@@ -17,6 +17,7 @@ from .lifecycle import LifecycleNotificationManager
 from .manager import AmbiguousReference, NotFound
 from .models import NotificationRecord
 from .security import MutationForbidden, require_mutation_access
+from .validation import DefinitionError
 
 _TRIGGER_SCHEMA = vol.Schema(
     {
@@ -96,7 +97,10 @@ class _Tool(llm.Tool):
     ) -> llm.ToolResult | JsonObjectType:
         """Use structured tool responses when supported by Home Assistant."""
         self.manager.require_available()
-        data = await self._async_execute(hass, tool_input, llm_context)
+        try:
+            data = await self._async_execute(hass, tool_input, llm_context)
+        except DefinitionError as err:
+            data = {"error": "invalid_definition", "field": err.field, "message": err.message}
         if hasattr(llm, "ToolResult"):
             return llm.ToolResult(data=data, error=bool(data.get("error")))
         return data

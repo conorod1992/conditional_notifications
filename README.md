@@ -711,6 +711,8 @@ The `conditional_notifications/history` WebSocket command still returns an array
 
 Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Editing or deleting a record invalidates its previous listeners and pending duration callback.
 
+Missing and unavailable notification entities count as failed targets. A provider timeout means delivery is uncertain. The watch retains the slot to avoid repeating an alert that might already have arrived. Check Details for the result on each channel.
+
 The integration saves the occurrence count before calling providers. It releases that slot on a known total failure. If shutdown interrupts provider dispatch, a channel might already have accepted the message. History records the interruption and the count stays reserved to avoid duplicate sends. A crash after reservation also retains that count. The integration does not automatically retry delivery.
 
 Watches can listen for another watch's lifecycle events. Each watch participates at most once in a recent chain, with a limit of 16 hops. Only successful deliveries emit `conditional_notifications_triggered`.

@@ -1263,13 +1263,20 @@ class NotificationManager:
                     and not self._deadline_reached(record),
                 )
                 delivered = any(r["success"] for r in results)
-                interrupted = False
-                event = "notification_sent" if delivered else "delivery_failed"
-                summary = (
-                    "Notification delivery completed"
-                    if delivered
-                    else "All delivery channels failed"
-                )
+                interrupted = any(r.get("uncertain") for r in results)
+                if delivered:
+                    event = "notification_sent"
+                    summary = (
+                        "Notification delivery completed"
+                        if all(r["success"] for r in results)
+                        else "Some delivery channels did not confirm delivery"
+                    )
+                elif interrupted:
+                    event = "delivery_interrupted"
+                    summary = "Delivery timed out. The reserved occurrence was retained."
+                else:
+                    event = "delivery_failed"
+                    summary = "All delivery channels failed"
                 details = {
                     "trigger": trigger,
                     "title": title,
@@ -1280,6 +1287,7 @@ class NotificationManager:
             except (TemplateError, TypeError, ValueError) as err:
                 results = [{"channel": "template", "success": False, "error": str(err)[:300]}]
                 delivered = False
+                interrupted = False
                 event = "template_error"
                 summary = "Notification template could not be rendered"
                 details = {
@@ -1290,7 +1298,7 @@ class NotificationManager:
             async with self._lock(record_id):
                 if self.store.records.get(record_id) is not record or record.revision != revision:
                     return
-                group.settle(record, sequence, keep=delivered, results=results)
+                group.settle(record, sequence, keep=delivered or interrupted, results=results)
                 pending_resolution = self._release_reservations(delivery_key, group)
                 self._add_history(record, event, summary, details)
                 resolution = self._apply_pending_resolution(record, pending_resolution)
@@ -1303,7 +1311,9 @@ class NotificationManager:
             if cancelled is not None:
                 raise cancelled
         except asyncio.CancelledError as err:
-            interrupted = isinstance(err, DeliveryInterrupted)
+            interrupted = isinstance(err, DeliveryInterrupted) or any(
+                r.get("uncertain") for r in results or []
+            )
             raise
         finally:
             if group is not None and sequence in group.pending:
