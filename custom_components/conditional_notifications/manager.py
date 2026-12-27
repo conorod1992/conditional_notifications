@@ -1672,7 +1672,14 @@ class NotificationManager:
                 and (source := record.definition.get("resolved_message"))
                 and self._resolution_is_current(record, revision, occurrence)
             ):
-                await self._async_send_resolution(record, revision, occurrence, trigger, source)
+                await self._async_send_followup(
+                    record,
+                    revision,
+                    trigger,
+                    record.definition.get("resolved_title", f"Resolved: {record.name}"),
+                    source,
+                    occurrence=occurrence,
+                )
         finally:
             # Delivery may be cancelled after the resolution is already on disk.
             if self._revision_live(record, revision) and self._deadline_reached(record):
@@ -1697,58 +1704,6 @@ class NotificationManager:
             and record.status in {"watching", "resolved"}
             and not self._deadline_reached(record)
         )
-
-    async def _async_send_resolution(
-        self,
-        record: NotificationRecord,
-        revision: int,
-        occurrence: int,
-        trigger: dict[str, Any],
-        source: str,
-    ) -> None:
-        record_id = record.id
-        try:
-            title = await async_render(
-                self.hass,
-                record.definition.get("resolved_title", f"Resolved: {record.name}"),
-                trigger,
-                record,
-            )
-            message = await async_render(self.hass, source, trigger, record)
-            if not await self._async_authorize_occurrence(record, revision):
-                return
-            if not self._resolution_is_current(record, revision, occurrence):
-                return
-            results = await async_deliver(
-                self.hass,
-                record,
-                title,
-                message,
-                self.options["delivery"],
-                is_current=lambda: self._resolution_is_current(record, revision, occurrence),
-            )
-            if not any(result["success"] for result in results):
-                async with self._lock(record_id):
-                    if not self._resolution_is_current(record, revision, occurrence):
-                        return
-                    self._add_history(
-                        record,
-                        "delivery_failed",
-                        "All resolution delivery channels failed",
-                        {"phase": "resolution", "delivery": results},
-                    )
-                    await self.store.async_save()
-        except (TemplateError, TypeError, ValueError) as err:
-            async with self._lock(record_id):
-                if not self._resolution_is_current(record, revision, occurrence):
-                    return
-                self._add_history(
-                    record,
-                    "template_error",
-                    "Resolution template could not be rendered",
-                    {"phase": "resolution", "error": str(err)[:300]},
-                )
-                await self.store.async_save()
 
     async def _async_expire(self, record_id: str, revision: int) -> None:
         record = self.store.records.get(record_id)
@@ -1809,62 +1764,81 @@ class NotificationManager:
             if cancelled is not None:
                 raise cancelled
             if saved and should_notify:
-                await self._async_send_expiry(record, revision)
+                await self._async_send_followup(
+                    record,
+                    revision,
+                    {"type": "expiry", "timestamp": dt_util.now().isoformat()},
+                    record.definition.get("expiry_title", f"Expired: {record.name}"),
+                    record.definition.get("expiry_message", "No qualifying event occurred."),
+                    occurrence=None,
+                )
         finally:
             if self._revision_live(record, revision) and record.status == "expired":
                 self._event("expired", record)
 
-    async def _async_send_expiry(self, record: NotificationRecord, revision: int) -> None:
-        record_id = record.id
-        trigger = {"type": "expiry", "timestamp": dt_util.now().isoformat()}
+    async def _async_send_followup(
+        self,
+        record: NotificationRecord,
+        revision: int,
+        trigger: dict[str, Any],
+        title_source: str,
+        message_source: str,
+        *,
+        occurrence: int | None,
+    ) -> None:
+        """Report resolution and expiry delivery without consuming an occurrence."""
+        phase = "expiry" if occurrence is None else "resolution"
+        label = "no-event expiry" if occurrence is None else "resolution"
+        previous_delivery = record.last_delivery
+
+        def is_current() -> bool:
+            if occurrence is None:
+                return self._revision_live(record, revision) and record.status == "expired"
+            if record.last_delivery and record.last_delivery is not previous_delivery:
+                return False
+            return self._resolution_is_current(record, revision, occurrence)
+
+        details: dict[str, Any] = {"phase": phase}
         try:
-            title = await async_render(
-                self.hass,
-                record.definition.get("expiry_title", f"Expired: {record.name}"),
-                trigger,
-                record,
-            )
-            message = await async_render(
-                self.hass,
-                record.definition.get("expiry_message", "No qualifying event occurred."),
-                trigger,
-                record,
-            )
-            if not await self._async_authorize_occurrence(record, revision):
+            title = await async_render(self.hass, title_source, trigger, record)
+            message = await async_render(self.hass, message_source, trigger, record)
+        except (TemplateError, TypeError, ValueError) as err:
+            event = "template_error"
+            summary = f"{phase.capitalize()} template could not be rendered"
+            details["error"] = str(err)[:300]
+            results = [{"channel": "template", "success": False, "error": details["error"]}]
+        else:
+            if not await self._async_authorize_occurrence(record, revision) or not is_current():
                 return
             results = await async_deliver(
-                self.hass,
-                record,
-                title,
-                message,
-                self.options["delivery"],
-                is_current=lambda: self._revision_live(record, revision)
-                and record.status == "expired",
+                self.hass, record, title, message, self.options["delivery"], is_current=is_current
             )
-            async with self._lock(record_id):
-                if not self._revision_live(record, revision) or record.status != "expired":
-                    return
-                success = any(result["success"] for result in results)
-                self._add_history(
-                    record,
-                    "expiry_notification" if success else "delivery_failed",
-                    "No-event expiry notification sent"
-                    if success
-                    else "All no-event expiry delivery channels failed",
-                    {"title": title, "message": message, "delivery": results},
-                )
-                await self.store.async_save()
-        except (TemplateError, TypeError, ValueError) as err:
-            async with self._lock(record_id):
-                if not self._revision_live(record, revision) or record.status != "expired":
-                    return
-                self._add_history(
-                    record,
-                    "template_error",
-                    "Expiry template failed",
-                    {"error": str(err)[:300]},
-                )
-                await self.store.async_save()
+            details["delivery"] = results
+            if phase == "expiry":
+                details.update(title=title, message=message)
+            else:
+                details["trigger"] = trigger
+            confirmed = sum(1 for result in results if result["success"])
+            if confirmed:
+                event = f"{phase}_notification"
+                summary = f"{label.capitalize()} notification sent"
+                if confirmed < len(results):
+                    summary += f" on {confirmed} of {len(results)} channels"
+            elif any(result.get("uncertain") for result in results):
+                event = "delivery_interrupted"
+                summary = f"{phase.capitalize()} delivery unconfirmed after timeout"
+            else:
+                event = "delivery_failed"
+                summary = f"All {label} delivery channels failed"
+
+        async with self._lock(record.id):
+            # A later failed alert can roll back its count. A cleared snapshot
+            # or newer result still takes precedence over this late response.
+            if not is_current() or record.last_delivery is not previous_delivery:
+                return
+            record.last_delivery = runtime_snapshot(results)
+            self._add_history(record, event, summary, details)
+            await self.store.async_save()
 
     async def async_test(self, record: NotificationRecord) -> dict[str, Any]:
         self._require_current_record(record)

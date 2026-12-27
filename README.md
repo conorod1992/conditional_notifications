@@ -726,7 +726,7 @@ Each notification record has its own lock and revision number. Runtime cancellat
 
 Restored watches attach observers after Home Assistant starts. If an observer such as a calendar is temporarily unavailable, its watch shows **Retrying** and retries after 5 seconds, doubling the interval up to 5 minutes. An expiry during retry does not send a no-event message.
 
-Missing and unavailable notification entities count as failed targets. A provider timeout means delivery is uncertain. The watch retains the slot to avoid repeating an alert that might already have arrived. Check Details for the result on each channel.
+Missing and unavailable notification entities count as failed targets. A provider timeout means delivery is uncertain. The watch retains the slot to avoid repeating an alert that might already have arrived. **Last delivery** in Details shows the latest channel results, including resolution and no-event expiry messages. History distinguishes partial delivery from total failure and unconfirmed timeouts. Follow-up messages do not consume additional occurrences.
 
 The integration saves the occurrence count before calling providers. It releases that slot on a known total failure. If shutdown interrupts provider dispatch, a channel might already have accepted the message. History records the interruption and the count stays reserved to avoid duplicate sends. A crash after reservation also retains that count. The integration does not automatically retry delivery.
 

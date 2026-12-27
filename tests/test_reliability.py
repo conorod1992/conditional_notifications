@@ -3502,3 +3502,124 @@ async def test_grouped_numeric_resolution_uses_attribute(manager):
     await h.async_block_till_done()
     assert not r.active_occurrence
     assert core.async_deliver.call_args.args[3] == "Cooled to 15.0"
+
+
+@pytest.mark.parametrize("phase", ["resolution", "expiry"])
+@pytest.mark.parametrize("outcome", ["success", "failed", "partial", "timeout", "template"])
+async def test_followup_delivery_outcome(manager, phase, outcome):
+    message = "{{ 1 / 0 }}" if outcome == "template" else "Follow-up"
+    record = await create(
+        manager,
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        expiry_message=message,
+        resolve_when=DOOR,
+        resolved_message=message,
+    )
+    if phase == "resolution":
+        await manager.async_trigger_now(record)
+    good = {"channel": "notify.phone", "success": True}
+    bad = {"channel": "notify.speaker", "success": False, "error": "offline"}
+    results = {
+        "success": [good],
+        "failed": [bad],
+        "partial": [good, bad],
+        "timeout": [{**bad, "error": "timed out", "uncertain": True}],
+        "template": [],
+    }[outcome]
+    core.async_deliver.return_value = results
+    if phase == "resolution":
+        await manager._async_resolve(record.id, record.revision, {"type": "state"})
+    else:
+        await manager._async_expire(record.id, record.revision)
+    row = manager.store.history[-1]
+    if outcome == "template":
+        assert record.last_delivery[0]["channel"] == "template"
+        assert not record.last_delivery[0]["success"]
+        assert row.event == "template_error"
+    else:
+        assert record.last_delivery == results
+        assert row.details["delivery"] == results
+        if outcome == "timeout":
+            assert row.event == "delivery_interrupted"
+            assert "unconfirmed" in row.summary.lower()
+        elif outcome == "failed":
+            assert row.event == "delivery_failed"
+        else:
+            assert row.event == f"{phase}_notification"
+            if outcome == "partial":
+                assert "1 of 2" in row.summary
+    assert row.details["phase"] == phase
+    assert on_disk(manager)[0]["last_delivery"] == record.last_delivery
+    assert record.notification_count == (1 if phase == "resolution" else 0)
+
+
+@pytest.mark.parametrize("superseded_by", ["failed_alert", "clear_snapshots", "during_render"])
+async def test_late_followup_delivery_cannot_replace_newer_snapshot(
+    manager, monkeypatch, superseded_by
+):
+    record = await create(manager, resolve_when=DOOR, resolved_message="Cleared")
+    await manager.async_trigger_now(record)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    failure = [{"channel": "notify.phone", "success": False, "error": "offline"}]
+
+    render = core.async_render
+
+    async def slow_render(hass, source, *args):
+        if source == "Cleared" and superseded_by == "during_render":
+            entered.set()
+            await finish.wait()
+        return await render(hass, source, *args)
+
+    monkeypatch.setattr(core, "async_render", slow_render)
+
+    async def send(_hass, _record, _title, message, *_args, **_kwargs):
+        if message == "Cleared":
+            assert superseded_by != "during_render"
+            entered.set()
+            await finish.wait()
+            return OK
+        return failure
+
+    core.async_deliver.side_effect = send
+    pending = asyncio.create_task(
+        manager._async_resolve(record.id, record.revision, {"type": "state"})
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if superseded_by != "clear_snapshots":
+            await manager.async_trigger_now(record)
+            expected = failure
+        else:
+            await manager.async_clear_history(record.id, clear_snapshots=True)
+            expected = []
+    finally:
+        finish.set()
+        await pending
+    assert record.notification_count == 1
+    assert record.last_delivery == expected == on_disk(manager)[0]["last_delivery"]
+    assert not any(row.event == "resolution_notification" for row in manager.store.history)
+
+
+@pytest.mark.parametrize("phase", ["resolution", "expiry"])
+async def test_followup_delivery_respects_history_privacy(manager, phase):
+    manager.options["retain_content"] = False
+    record = await create(
+        manager,
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+        notify_on_expiry=True,
+        resolve_when=DOOR,
+        resolved_message="Cleared",
+    )
+    if phase == "resolution":
+        await manager.async_trigger_now(record)
+    core.async_deliver.return_value = [
+        *OK,
+        {"channel": "notify.phone", "success": False, "error": "private provider data"},
+    ]
+    if phase == "resolution":
+        await manager._async_resolve(record.id, record.revision, {"type": "state"})
+    else:
+        await manager._async_expire(record.id, record.revision)
+    assert manager.store.history[-1].details == {"phase": phase}
+    assert "private provider data" not in manager.store.history[-1].summary
