@@ -434,6 +434,7 @@ class NotificationManager:
         record.qualifying_match_seen = False
         record.last_accepted_at = None
         record.last_trigger_at = None
+        record.duration_matches = {}
         record.last_trigger = None
         record.last_ignored_reason = None
         record.last_delivery = []
@@ -509,6 +510,9 @@ class NotificationManager:
         """Optionally build observers without exposing an uncommitted revision."""
         return None
 
+    def _retarget_runtime(self, runtime: RuntimeSubscriptions, revision: int) -> None:
+        runtime.revision = revision
+
     async def _async_replace_record(
         self, record: NotificationRecord, candidate: NotificationRecord
     ) -> RuntimeSubscriptions | None:
@@ -517,6 +521,8 @@ class NotificationManager:
         candidate.revision = record.revision + 1
         self._reconcile_progress(candidate)
         runtime = await self._async_prepare_runtime(candidate)
+        if runtime is not None and candidate.status == "retrying":
+            candidate.status = "active" if candidate.active_occurrence else "watching"
         # Keep the live object's identity, and the candidate definitions used as
         # keys by native condition checkers. No suspension during the handover.
         for field in fields(record):
@@ -600,11 +606,18 @@ class NotificationManager:
         ):
             await self._async_match_current(record)
 
+    @staticmethod
+    def _check_new_deadline(definition: dict[str, Any]) -> None:
+        deadline = parse_datetime(definition.get("expires_at"))
+        if deadline is not None and deadline <= dt_util.now():
+            raise DefinitionError("expires_at", "choose a future deadline or remove expiry")
+
     async def async_create(
         self, definition: dict[str, Any], owner_id: str | None
     ) -> dict[str, Any]:
         normalized = await self._async_validate_definition_for_owner(definition, owner_id)
         validate_service_targets(normalized)
+        self._check_new_deadline(normalized)
         record = NotificationRecord.create(normalized, owner_id)
         record.enabled = bool(normalized.pop("enabled", True))
         if not record.enabled:
@@ -670,6 +683,10 @@ class NotificationManager:
             merged["name"] = changes.get("name", record.name)
             normalized = await self._async_validate_definition_for_owner(merged, record.owner_id)
             validate_service_targets(normalized, record.definition)
+            if parse_datetime(normalized.get("expires_at")) != parse_datetime(
+                record.definition.get("expires_at")
+            ):
+                self._check_new_deadline(normalized)
             requested_enabled = bool(normalized.pop("enabled", record.enabled))
             semantic_change = self._definition_is_semantic_change(record.definition, normalized)
             naturally_completed = self._completed_naturally(record)
@@ -707,7 +724,33 @@ class NotificationManager:
                 candidate.status = "expired"
                 candidate.enabled = False
                 candidate.paused = False
-            runtime = await self._async_replace_record(record, candidate)
+            # Keep HA's running duration callbacks on a presentation-only edit.
+            # Their observer definitions and compiled checkers must keep identity.
+            live = self._runtimes.get(record.id)
+            reuse = (
+                live is not None
+                and getattr(live, "ready", False)
+                and not live.cancelled
+                and not semantic_change
+                and candidate.enabled == record.enabled
+                and candidate.status == record.status
+                and candidate.definition.get("match_current_state")
+                == record.definition.get("match_current_state")
+            )
+            runtime: RuntimeSubscriptions | None
+            if reuse and live is not None:
+                for key in ("triggers", "conditions", "resolve_when"):
+                    if key in record.definition:
+                        normalized[key] = record.definition[key]
+                record.definition = normalized
+                record.name, record.description = candidate.name, candidate.description
+                record.semantic_key = candidate.semantic_key
+                record.updated_at = utc_iso()
+                record.revision += 1
+                self._retarget_runtime(live, record.revision)
+                runtime = live
+            else:
+                runtime = await self._async_replace_record(record, candidate)
             self._add_history(
                 record,
                 "updated",
@@ -719,7 +762,8 @@ class NotificationManager:
             cancelled = await self._async_save_published()
         if abandoned_active_occurrence:
             async_clear(self.hass, record.id)
-        await self._async_finish_change(record, runtime)
+        if not reuse:
+            await self._async_finish_change(record, runtime)
         return self._change_result("updated", record, cancelled)
 
     async def async_duplicate(
@@ -921,13 +965,20 @@ class NotificationManager:
         return True
 
     async def _async_start_watching(
-        self, record: NotificationRecord, runtime: RuntimeSubscriptions
+        self,
+        record: NotificationRecord,
+        runtime: RuntimeSubscriptions,
+        *,
+        allow_current: bool = True,
+        restore: bool = False,
     ) -> None:
         """A scheduled start has no caller to report an attachment error to."""
         if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
             return
         try:
-            await self.async_rebuild(record)
+            await self.async_rebuild(
+                record, allow_current=allow_current, prove_current_durations=restore
+            )
         except Exception:
             _LOGGER.exception("Cannot start scheduled notification %s", record.id)
             async with self._lock(record.id):
@@ -1178,7 +1229,6 @@ class NotificationManager:
                 ):
                     await self._async_persist_ignored(record, "Ignored by debounce")
                     return
-                record.last_trigger_at = now.isoformat()
                 record.last_trigger = runtime_snapshot(trigger)
                 cooldown = duration_seconds(record.definition.get("cooldown"))
                 last_accepted_at = parse_datetime(record.last_accepted_at)
@@ -1203,10 +1253,19 @@ class NotificationManager:
                     await self.store.async_save()
                     self._broadcast("ignored", record, record.id)
                     return
+                record.last_trigger_at = now.isoformat()
                 group = self._delivery_store().setdefault(
                     delivery_key, DeliveryReservations(record.last_accepted_at)
                 )
-                sequence = group.reserve(record, now.isoformat())
+                index = trigger.get("trigger_index")
+                duration_key = (
+                    str(index)
+                    if isinstance(index, int)
+                    and 0 <= index < len(record.definition["triggers"])
+                    and record.definition["triggers"][index].get("for")
+                    else None
+                )
+                sequence = group.reserve(record, now.isoformat(), duration_key)
                 record.qualifying_match_seen = True
                 record.last_ignored_reason = None
                 runtime = self._runtimes.get(record.id)
@@ -1610,7 +1669,9 @@ class NotificationManager:
         if record is None or not self._revision_live(record, revision):
             return
         if (
-            record.definition.get("notify_on_expiry")
+            record.enabled
+            and not record.paused
+            and record.definition.get("notify_on_expiry")
             and not record.qualifying_match_seen
             and not record.expiry_handled()
             and not await self._async_authorize_occurrence(record, revision)
@@ -1625,7 +1686,14 @@ class NotificationManager:
             ):
                 return
             should_notify = (
-                bool(record.definition.get("notify_on_expiry")) and not record.qualifying_match_seen
+                record.enabled
+                and not record.paused
+                and bool(record.definition.get("notify_on_expiry"))
+                and not record.qualifying_match_seen
+                and record.status != "retrying"
+            )
+            clear_active = record.active_occurrence and record.definition.get(
+                "clear_on_resolve", True
             )
             record.status = "expired"
             record.enabled = False
@@ -1635,6 +1703,8 @@ class NotificationManager:
             record.updated_at = utc_iso()
             self._add_history(record, "expired", "Observation window expired")
             saved, cancelled = await self._async_save_transition()
+            if clear_active:
+                async_clear(self.hass, record.id)
             if not saved and cancelled is None and should_notify:
                 self._add_history(
                     record,

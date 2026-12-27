@@ -198,7 +198,7 @@ class ConditionalNotificationsPanel extends BasePanel {
     return `<article class="card status-card" tabindex="0" data-details-card="${id}" aria-label="View details for ${esc(record.name)}">
       <div class="card-top"><div class="status-icon ${esc(record.status)}">●</div>
       <div class="grow"><h3>${esc(record.name)}</h3><p>${esc(trigger)}</p></div><span class="badge">${esc(record.status)}</span></div>
-      <div class="meta"><span>🔔 ${esc(record.notification_count)} occurrences${Number.isInteger(record.remaining_notifications) ? ` · ${esc(record.remaining_notifications)} remaining` : ""}</span>
+      <div class="meta"><span>🔔 ${esc(record.notification_count)} occurrence${record.notification_count === 1 ? "" : "s"}${Number.isInteger(record.remaining_notifications) ? ` · ${esc(record.remaining_notifications)} remaining` : ""}</span>
       <span>◷ ${esc(eligibility.state)}</span>
       ${warning ? `<span>⚠ ${esc(warning)}</span>` : ""}
       ${record.owner_id === null ? `<span>${manage ? "Shared" : "Shared · read only"}</span>` : ""}

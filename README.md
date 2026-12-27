@@ -354,7 +354,7 @@ Example:
 
 ### Debounce
 
-Debounce helps ignore or collapse rapid repeated changes which happen close together.
+Debounce suppresses rapid repeated matches. A trigger rejected by a condition does not start the debounce interval.
 
 This can be useful for noisy sensors or events which may fire several times in quick succession.
 
@@ -370,7 +370,7 @@ If the state stops matching before the duration is reached, the pending occurren
 
 ### Availability and expiry
 
-The deadline continues to run while a watch is paused. Each deadline is handled once, including across reloads. Changing the title, pausing or toggling an expired watch cannot send the expiry message again. Set a new future deadline or remove the expired deadline to watch again.
+New watches and duplicates need a future expiry or no expiry. A paused or disabled watch still expires on schedule, without a no-event message. Expiring an active occurrence clears its local persistent notification when **Clear on resolve** is enabled. Each deadline is handled once, including across reloads. Changing the title, pausing or toggling an expired watch cannot send the expiry message again. Set a new future deadline or remove the expired deadline to watch again.
 
 You can limit when a notification is active using:
 
@@ -709,7 +709,9 @@ If Home Assistant cannot write the store, check **Settings → System → Repair
 
 The `conditional_notifications/history` WebSocket command still returns an array when no paging options are supplied. A `limit` of 1–200 or a cursor requests a page containing `items`, `total`, `next_cursor` and `reset`. Use `before` for older entries or `since` for newer ones, passing an event ID. The server applies ownership filters first. Replace cached rows when `reset` is true.
 
-Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Editing or deleting a record invalidates its previous listeners and pending duration callback.
+Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Changing the trigger rules or deleting a watch invalidates its previous listeners. Cosmetic changes preserve pending timers. A scheduled start honors **Match current state**.
+
+Restored watches attach observers after Home Assistant starts. If an observer such as a calendar is temporarily unavailable, its watch shows **Retrying** and retries after 5 seconds, doubling the interval up to 5 minutes. An expiry during retry does not send a no-event message.
 
 Missing and unavailable notification entities count as failed targets. A provider timeout means delivery is uncertain. The watch retains the slot to avoid repeating an alert that might already have arrived. Check Details for the result on each channel.
 

@@ -35,15 +35,20 @@ class LifecycleNotificationManager(NotificationManager):
         for key in [key for key in store if key[0] == record_id]:
             store.pop(key, None)
 
+    def _retarget_runtime(self, runtime: RuntimeSubscriptions, revision: int) -> None:
+        store = self._correlation_store()
+        if matches := store.pop((runtime.notification_id, runtime.revision), None):
+            store[(runtime.notification_id, revision)] = matches
+        super()._retarget_runtime(runtime, revision)
+
     async def _async_setup_window(
         self, record: NotificationRecord, runtime: RuntimeSubscriptions
     ) -> bool:
         """Release partial matches when a watch expires, is deleted or unloads."""
         if record.definition.get("match") == "all_within":
-            key = (record.id, runtime.revision)
 
             def clear_matches() -> None:
-                self._correlation_store().pop(key, None)
+                self._correlation_store().pop((record.id, runtime.revision), None)
 
             runtime.add(clear_matches)
         return await super()._async_setup_window(record, runtime)

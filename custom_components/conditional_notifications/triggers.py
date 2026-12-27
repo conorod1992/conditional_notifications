@@ -96,6 +96,7 @@ class RuntimeSubscriptions:
         self._unsubscribers: list[Callable[[], None]] = []
         self._duration: dict[int, Callable[[], None]] = {}
         self._guards: dict[int, Callable[[], None]] = {}
+        self.retry_delay = 0
         self.ready = False
         self.cancelled = False
 

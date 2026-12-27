@@ -37,6 +37,7 @@ async def async_setup_entry(
     domain_data.setdefault("subscribers", set())
 
     manager = LifecycleNotificationManager(hass, dict(entry.options))
+    manager.defer_before_start = True
     initialized = False
     try:
         await manager.async_initialize()

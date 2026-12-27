@@ -7,9 +7,10 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import callback
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from .conditions import is_unknown_state, state_value
@@ -37,6 +38,13 @@ _LOGGER = logging.getLogger(__name__)
 
 class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
     """Use HA-native trigger/condition machinery while preserving notification lifecycle."""
+
+    defer_before_start = False
+
+    def _waiting_for_start(self) -> bool:
+        return getattr(self.hass, "state", None) is CoreState.starting or (
+            self.defer_before_start and self.hass.state is CoreState.not_running
+        )
 
     async def _async_check_observation_access(self, record: NotificationRecord) -> None:
         await async_validate_observation_access(self.hass, record.definition, record.owner_id)
@@ -234,7 +242,12 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
     ) -> RuntimeSubscriptions | None:
         """Attach against a detached runtime. Callbacks ignore it until publication."""
         self.require_available()
-        if not candidate.enabled or candidate.paused or candidate.expiry_handled():
+        if (
+            self._waiting_for_start()
+            or not candidate.enabled
+            or candidate.paused
+            or candidate.expiry_handled()
+        ):
             return None
         await self._async_check_observation_access(candidate)
         self.require_available()
@@ -264,6 +277,15 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         projected = legacy_trigger_view(definition)
         if projected is None:
             return
+        # A reload is not a new edge if this exact state already delivered.
+        record = self.store.records.get(runtime.notification_id)
+        if record and projected.get("entity_id"):
+            state = self.hass.states.get(projected["entity_id"])
+            accepted_at = parse_datetime(record.duration_matches.get(str(index)))
+            if state is not None and accepted_at is not None:
+                since = state.last_updated if projected.get("attribute") else state.last_changed
+                if since <= accepted_at:
+                    return
         if not is_native_trigger(definition):
             super()._seed_current_duration(runtime, projected, index, accepted)
             return
@@ -341,7 +363,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         if current_record is not record or current_record.revision != revision:
             return
         self._clear_correlation(record.id)
-        if old := self._runtimes.pop(record.id, None):
+        old = self._runtimes.pop(record.id, None)
+        delay = old.retry_delay if old else 0
+        if old:
             old.cancel()
         runtime = RuntimeSubscriptions(self.hass, record.id, record.revision)
         self._runtimes[record.id] = runtime
@@ -350,11 +374,66 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if not await self._async_setup_window(record, runtime):
                 return
 
-            await self._async_attach_observers(
-                record, runtime, allow_current, prove_current_durations
-            )
+            if self._waiting_for_start():
+
+                @callback
+                def started(_: HomeAssistant) -> None:
+                    if not runtime.cancelled:
+                        self._schedule_task(
+                            self._async_start_watching(
+                                record, runtime, allow_current=allow_current, restore=True
+                            )
+                        )
+
+                runtime.add(async_at_started(self.hass, started))
+                return
+
+            try:
+                await self._async_attach_observers(
+                    record, runtime, allow_current, prove_current_durations
+                )
+            except (DefinitionError, HomeAssistantError, KeyError) as err:
+                # Validation succeeded earlier. An unavailable observer during
+                # restoration must not permanently quarantine its definition.
+                if not prove_current_durations and not any(
+                    item.get("trigger") == "calendar"
+                    for item in [
+                        *record.definition["triggers"],
+                        record.definition.get("resolve_when") or {},
+                    ]
+                ):
+                    raise
+                if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
+                    return
+                runtime.cancel()
+                retry = RuntimeSubscriptions(self.hass, record.id, revision)
+                self._runtimes[record.id] = retry
+                retry.retry_delay = min(300, max(5, delay * 2))
+                record.status = "retrying"
+                if not delay:
+                    _LOGGER.warning("Will retry attaching watch %s: %s", record.id, err)
+                if not await self._async_setup_window(record, retry):
+                    return
+
+                @callback
+                def again(_: datetime) -> None:
+                    if not retry.cancelled:
+                        self._schedule_task(
+                            self._async_start_watching(
+                                record, retry, allow_current=allow_current, restore=True
+                            )
+                        )
+
+                retry.add(async_call_later(self.hass, retry.retry_delay, again))
+                self._broadcast("updated", record, record.id)
+                return
             if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
                 return
+            if record.status == "retrying":
+                record.status = "active" if record.active_occurrence else "watching"
+                await self.store.async_save()
+                if runtime.cancelled or not self._revision_live(record, revision):
+                    return
             if record.definition.get("resolve_when"):
                 await self._async_resolve_if_current(record)
                 if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
@@ -391,7 +470,6 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             def accepted(
                 context: dict[str, Any],
                 record_id: str = record.id,
-                revision: int = record.revision,
                 *,
                 native_variables: dict[str, Any] | None = None,
             ) -> None:
@@ -402,7 +480,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 ):
                     self._schedule_task(
                         self._async_trigger(
-                            record_id, revision, context, native_variables=native_variables
+                            record_id, runtime.revision, context, native_variables=native_variables
                         )
                     )
 
@@ -429,14 +507,13 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             def resolved(
                 context: dict[str, Any],
                 record_id: str = record.id,
-                revision: int = record.revision,
             ) -> None:
                 if (
                     runtime.ready
                     and not runtime.cancelled
                     and self._runtimes.get(record_id) is runtime
                 ):
-                    self._schedule_task(self._async_resolve(record_id, revision, context))
+                    self._schedule_task(self._async_resolve(record_id, runtime.revision, context))
 
             resolution_index = len(record.definition["triggers"])
             if is_native_trigger(resolve_definition):

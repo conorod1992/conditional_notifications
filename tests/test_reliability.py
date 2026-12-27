@@ -334,6 +334,11 @@ async def test_setup_retry_cannot_leave_two_listeners(manager, monkeypatch):
             await result
     try:
         assert await integration.async_setup_entry(hass, entry)
+        from homeassistant.core import CoreState
+
+        hass.set_state(CoreState.running)
+        hass.bus.async_fire("homeassistant_started")
+        await hass.async_block_till_done()
         hass.bus.async_fire("local_signal")
         await hass.async_block_till_done()
         assert core.async_deliver.await_count == 1
@@ -489,8 +494,9 @@ async def test_successful_edit_detaches_old_revision_only(manager):
 
 async def test_only_one_expiry_per_cycle(manager):
     record = await create(
-        manager, expires_at=(dt_util.now() - timedelta(days=1)).isoformat(), notify_on_expiry=True
+        manager, expires_at=(dt_util.now() + timedelta(days=1)).isoformat(), notify_on_expiry=True
     )
+    await manager._async_expire(record.id, record.revision)
     assert core.async_deliver.await_count == 1
     await manager.async_set_enabled(record, False)
     assert core.async_deliver.await_count == 1
@@ -709,8 +715,9 @@ async def test_expiry_during_failed_delivery_stays_terminal(manager, monkeypatch
 
 
 async def test_expiry_consumed_across_actions_updates_and_reload(manager):
-    deadline = (dt_util.now() - timedelta(days=1)).isoformat()
+    deadline = (dt_util.now() + timedelta(days=1)).isoformat()
     record = await create(manager, expires_at=deadline, notify_on_expiry=True)
+    await manager._async_expire(record.id, record.revision)
     for toggle in (True, False):
         await manager.async_set_paused(record, toggle)
         await manager.async_set_enabled(record, toggle)
@@ -769,10 +776,11 @@ async def test_restricted_template_exception_in_other_phases(manager, phase):
         record = await create(
             manager,
             "owner",
-            expires_at=(dt_util.now() - timedelta(days=1)).isoformat(),
+            expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
             notify_on_expiry=True,
             expiry_message="{{ 1 / 0 }}",
         )
+        await manager._async_expire(record.id, record.revision)
         assert record.status == "expired"
         core.async_deliver.assert_not_awaited()
     else:
@@ -788,8 +796,9 @@ async def test_restricted_template_exception_in_other_phases(manager, phase):
 
 async def test_old_expired_record_without_marker_remains_terminal(manager):
     record = await create(
-        manager, expires_at=(dt_util.now() - timedelta(hours=1)).isoformat(), notify_on_expiry=True
+        manager, expires_at=(dt_util.now() + timedelta(hours=1)).isoformat(), notify_on_expiry=True
     )
+    await manager._async_expire(record.id, record.revision)
     data = record.as_dict()
     data.pop("handled_expiry")
     restored = NotificationRecord.from_dict(data)
@@ -1991,7 +2000,7 @@ async def test_cancelled_recovery_updates_other_panels(manager):
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])
-async def test_deleted_during_expiry_is_not_republished(manager, operation):
+async def test_deleted_during_expiry_is_not_republished(manager, operation, monkeypatch):
     started, release = asyncio.Event(), asyncio.Event()
 
     async def hold(*args, **kwargs):
@@ -2000,8 +2009,15 @@ async def test_deleted_during_expiry_is_not_republished(manager, operation):
         return OK
 
     core.async_deliver.side_effect = hold
+    deadline = dt_util.now() + timedelta(days=1)
+    finish = manager._async_finish_change
+
+    async def cross_deadline(*args, **kwargs):
+        monkeypatch.setattr(dt_util, "now", lambda: deadline)
+        await finish(*args, **kwargs)
+
     expiry = {
-        "expires_at": (dt_util.now() - timedelta(days=1)).isoformat(),
+        "expires_at": deadline.isoformat(),
         "notify_on_expiry": True,
     }
     if operation == "update":
@@ -2013,6 +2029,7 @@ async def test_deleted_during_expiry_is_not_republished(manager, operation):
         )
     events = []
     manager.subscribe(events.append)
+    monkeypatch.setattr(manager, "_async_finish_change", cross_deadline)
     task = asyncio.create_task(change)
     try:
         await asyncio.wait_for(started.wait(), 3)
@@ -2677,3 +2694,166 @@ async def test_bad_voice_date_returns_correctable_tool_error(manager):
         result = result.data
     assert result["error"] == "invalid_definition" and result["field"] == "expires_at"
     assert not manager.store.records
+
+
+@pytest.mark.parametrize("operation", ["pause", "disable"])
+async def test_inactive_deadline_ends_without_no_event_message(manager, operation):
+    r = await create(
+        manager, expires_at=(dt_util.now() + timedelta(days=1)).isoformat(), notify_on_expiry=True
+    )
+    if operation == "pause":
+        await manager.async_set_paused(r, True)
+    else:
+        await manager.async_set_enabled(r, False)
+    await manager._async_expire(r.id, r.revision)
+    assert r.expiry_handled() and r.status == "expired"
+    core.async_deliver.assert_not_awaited()
+
+
+async def test_new_and_duplicated_elapsed_deadlines_do_not_alert(manager):
+    past = (dt_util.now() - timedelta(minutes=1)).isoformat()
+    with pytest.raises(DefinitionError, match="future"):
+        await create(manager, expires_at=past, notify_on_expiry=True)
+    r = await create(manager)
+    with pytest.raises(DefinitionError, match="future"):
+        await manager.async_update(r, {"expires_at": past})
+    r.definition.update(expires_at=past, notify_on_expiry=True)
+    with pytest.raises(DefinitionError, match="future"):
+        await manager.async_duplicate(r, None)
+    assert len(manager.store.records) == 1
+    core.async_deliver.assert_not_awaited()
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_startup_waits_then_accepts_a_real_edge(manager, native):
+    from homeassistant.core import CoreState
+
+    h = manager.hass
+    trigger = {
+        "trigger" if native else "type": "state",
+        "entity_id": "binary_sensor.door",
+        "to": "on",
+    }
+    r = await create(manager, triggers=[trigger])
+    await manager.async_shutdown()
+    h.set_state(CoreState.starting)
+    await manager.async_initialize()
+    h.states.async_set("binary_sensor.door", "unavailable")
+    h.states.async_set("binary_sensor.door", "on")
+    await h.async_block_till_done()
+    h.set_state(CoreState.running)
+    h.bus.async_fire("homeassistant_started")
+    await h.async_block_till_done()
+    core.async_deliver.assert_not_awaited()
+    h.states.async_set("binary_sensor.door", "off")
+    h.states.async_set("binary_sensor.door", "on")
+    await h.async_block_till_done()
+    assert manager.store.records[r.id].notification_count == 1
+
+
+async def test_temporary_attachment_retries_with_backoff_and_stops_on_delete(manager, monkeypatch):
+    from custom_components.conditional_notifications import native_manager
+
+    timers = []
+
+    def later(hass, seconds, callback):
+        timers.append((seconds, callback))
+        return Mock()
+
+    monkeypatch.setattr(native_manager, "async_call_later", later)
+    r = await create(manager, triggers=[{"trigger": "event", "event_type": "lab_retry"}])
+    await manager.async_shutdown()
+    attach = native_manager.async_attach_native_trigger
+    monkeypatch.setattr(
+        native_manager,
+        "async_attach_native_trigger",
+        AsyncMock(side_effect=HomeAssistantError("not loaded")),
+    )
+    await manager.async_initialize()
+    restored = manager.store.records[r.id]
+    assert restored.status == "retrying" and not manager.store.invalid_records
+    timers[0][1](None)
+    await manager.hass.async_block_till_done()
+    assert [delay for delay, _ in timers] == [5, 10]
+    monkeypatch.setattr(native_manager, "async_attach_native_trigger", attach)
+    timers[1][1](None)
+    await manager.hass.async_block_till_done()
+    manager.hass.bus.async_fire("lab_retry")
+    await manager.hass.async_block_till_done()
+    assert restored.notification_count == 1
+    await manager.async_delete(restored)
+    timers[1][1](None)
+    await manager.hass.async_block_till_done()
+    assert not manager._runtimes
+
+
+async def test_title_edit_keeps_pending_duration_and_reload_does_not_repeat(manager, monkeypatch):
+    timers = []
+
+    def schedule(_hass, _seconds, callback):
+        timers.append(callback)
+        return Mock()
+
+    monkeypatch.setattr(
+        "custom_components.conditional_notifications.triggers.async_call_later", schedule
+    )
+    h = manager.hass
+    h.states.async_set("binary_sensor.door", "off")
+    r = await create(
+        manager, triggers=[{**DOOR, "for": 60}, {"type": "event", "event_type": "other_match"}]
+    )
+    h.states.async_set("binary_sensor.door", "on")
+    await h.async_block_till_done()
+    await manager.async_update(r, {"title": "Updated"})
+    assert len(timers) == 1
+    timers[0](dt_util.now())
+    await h.async_block_till_done()
+    assert r.notification_count == 1 and core.async_deliver.await_args.args[2] == "Updated"
+    h.bus.async_fire("other_match")
+    await h.async_block_till_done()
+    assert r.notification_count == 2
+    await manager.async_shutdown()
+    await manager.async_initialize()
+    assert len(timers) == 1
+    h.states.async_set("binary_sensor.door", "off")
+    h.states.async_set("binary_sensor.door", "on")
+    await h.async_block_till_done()
+    assert len(timers) == 2
+
+
+async def test_future_start_honours_current_match(manager, monkeypatch):
+    start = dt_util.now() + timedelta(hours=1)
+    manager.hass.states.async_set("binary_sensor.door", "on")
+    r = await create(
+        manager, triggers=[DOOR], match_current_state=True, available_from=start.isoformat()
+    )
+    monkeypatch.setattr(dt_util, "now", lambda: start)
+    await manager._async_start_watching(r, manager._runtimes[r.id])
+    assert r.notification_count == 1
+
+
+async def test_condition_rejection_does_not_consume_debounce(manager):
+    r = await create(
+        manager,
+        debounce=60,
+        conditions=[{"type": "state", "entity_id": "binary_sensor.door", "state": "on"}],
+    )
+    await manager.async_trigger_now(r)
+    manager.hass.states.async_set("binary_sensor.door", "on")
+    await manager.async_trigger_now(r)
+    assert r.notification_count == 1
+
+
+@pytest.mark.parametrize("clear", [False, True])
+async def test_expiry_dismisses_active_local_alert_according_to_policy(manager, monkeypatch, clear):
+    dismiss = Mock()
+    monkeypatch.setattr(core, "async_clear", dismiss)
+    r = await create(
+        manager,
+        resolve_when=DOOR,
+        clear_on_resolve=clear,
+        expires_at=(dt_util.now() + timedelta(days=1)).isoformat(),
+    )
+    await manager.async_trigger_now(r)
+    await manager._async_expire(r.id, r.revision)
+    assert dismiss.call_count == int(clear)

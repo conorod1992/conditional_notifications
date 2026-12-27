@@ -151,6 +151,7 @@ class NotificationRecord:
     qualifying_match_seen: bool = False
     last_accepted_at: str | None = None
     last_trigger_at: str | None = None
+    duration_matches: dict[str, str] = field(default_factory=dict)
     last_trigger: dict[str, Any] | None = None
     last_ignored_reason: str | None = None
     last_delivery: list[dict[str, Any]] = field(default_factory=list)
@@ -214,6 +215,16 @@ class NotificationRecord:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"record {key} must be a string or null")
 
+        matches = values.get("duration_matches", {})
+        if not isinstance(matches, dict) or any(
+            not isinstance(key, str)
+            or not key.isdecimal()
+            or not isinstance(value, str)
+            or parse_datetime(value) is None
+            for key, value in matches.items()
+        ):
+            raise ValueError("Invalid duration match timestamps")
+
         # Older stores only recorded the terminal status.
         if values.get("status") == "expired" and "handled_expiry" not in values:
             values["handled_expiry"] = definition.get("expires_at")
@@ -274,6 +285,7 @@ class NotificationRecord:
     def public_dict(self, now: datetime | None = None) -> dict[str, Any]:
         current = now or dt_util.now()
         result = self.as_dict()
+        result.pop("duration_matches", None)
         result["currently_active"] = self.is_temporally_active(current)
         result["remaining_notifications"] = self.remaining()
         cooldown = duration_seconds(self.definition.get("cooldown"))
