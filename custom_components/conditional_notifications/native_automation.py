@@ -25,6 +25,10 @@ from .validation import DefinitionError
 _LOGGER = logging.getLogger(__name__)
 
 
+class CalendarAttachmentError(DefinitionError):
+    """HA could not attach a validated trigger slot containing a calendar."""
+
+
 def is_native_trigger(definition: dict[str, Any]) -> bool:
     """Return whether a trigger uses Home Assistant's native trigger schema."""
     return (
@@ -273,6 +277,15 @@ async def _async_initialize_native(
     # A group can return a remover for *some* branches and log errors for
     # others. The owning runtime will unwind all successful attachments.
     if failed:
+        # HA flattens groups and normalizes trigger/platform aliases during
+        # validation. Classify just this slot, not the watch's other triggers.
+        if any(
+            trigger_kind(branch) == "calendar" and branch.get("enabled") is not False
+            for branch in validated
+        ):
+            raise CalendarAttachmentError(
+                path, "Home Assistant did not attach the calendar trigger"
+            )
         raise DefinitionError(path, "Home Assistant did not attach the trigger")
     # None without errors means all fragments were intentionally disabled.
     return remove is not None
@@ -299,6 +312,7 @@ async def async_attach_native_trigger(
     validated = await async_prepare_native_trigger(hass, definition, f"triggers.{index}")
     # HA initializes each slot separately, so its implicit ID would always
     # start at zero. Branches in an OR group share the parent slot by default.
+    branches = {str(position): branch for position, branch in enumerate(validated)}
     for branch in validated:
         branch.setdefault("id", str(index))
     if len(validated) == 1 and "variables" in validated[0]:
@@ -306,14 +320,33 @@ async def async_attach_native_trigger(
 
     async def action(run_variables: dict[str, Any], context: Context | None = None) -> None:
         del context
-        if _unavailable_attribute(run_variables, definition):
+        # HA reports the flattened branch position even when branches share
+        # an ID. Attribute-based numeric triggers omit the attribute at runtime.
+        position = run_variables.get("trigger", {}).get("idx")
+        branch = branches.get(str(position), definition)
+        if _unavailable_attribute(run_variables, branch):
             return
         accepted(
-            normalize_native_trigger_context(hass, run_variables, index, definition),
+            normalize_native_trigger_context(hass, run_variables, index, branch),
             native_variables=run_variables,
         )
 
-    await _async_initialize_native(runtime, validated, action, name, f"triggers.{index}")
+    path = f"triggers.{index}"
+    calendars = [trigger_kind(branch) == "calendar" for branch in validated]
+    if any(calendars) and not all(calendars):
+        # HA logs errors for the entire batch. Attach non-calendar siblings
+        # first so their failures cannot be mistaken for a late calendar.
+        # Disabled placeholders preserve trigger.idx and template variables.
+        for calendar_batch in (False, True):
+            batch = [
+                branch if is_calendar == calendar_batch else {**branch, "enabled": False}
+                for branch, is_calendar in zip(validated, calendars, strict=True)
+            ]
+            await _async_initialize_native(runtime, batch, action, name, path)
+            if runtime.cancelled:
+                return
+    else:
+        await _async_initialize_native(runtime, validated, action, name, path)
 
 
 async def async_attach_native_resolution_trigger(
@@ -333,8 +366,8 @@ async def async_attach_native_resolution_trigger(
 
     async def action(run_variables: dict[str, Any], context: Context | None = None) -> None:
         del context
-        if not _unavailable_attribute(run_variables, definition):
-            accepted(normalize_native_trigger_context(hass, run_variables, index, definition))
+        if not _unavailable_attribute(run_variables, validated[0]):
+            accepted(normalize_native_trigger_context(hass, run_variables, index, validated[0]))
 
     validated[0].setdefault("id", str(index))
     if "variables" in validated[0]:

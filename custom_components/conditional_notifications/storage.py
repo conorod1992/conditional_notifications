@@ -194,6 +194,10 @@ class NotificationStore:
                     "Ignoring malformed Conditional Notifications history item: %s", err
                 )
 
+    async def async_remove(self) -> None:
+        """Erase persistent data after an explicit removal preference."""
+        await self._store.async_remove()
+
     async def async_save(self) -> bool:
         """Report whether a subsequent provider call has a durable reservation."""
         data = {

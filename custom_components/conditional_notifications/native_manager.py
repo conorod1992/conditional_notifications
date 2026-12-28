@@ -7,16 +7,24 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import callback
+from homeassistant.core import CoreState, Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
-from .conditions import is_unknown_state, state_value
+from .conditions import is_unknown_state, numeric_matches, numeric_value, state_value
+from .const import DOMAIN
 from .lifecycle import LifecycleNotificationManager as LegacyLifecycleNotificationManager
-from .manager import NotFound, NotificationManager
+from .manager import NotFound
 from .models import NotificationRecord, parse_datetime, utc_iso
 from .native_automation import (
+    CalendarAttachmentError,
     async_attach_native_resolution_trigger,
     async_attach_native_trigger,
     async_build_native_condition_checkers,
@@ -37,6 +45,13 @@ _LOGGER = logging.getLogger(__name__)
 
 class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
     """Use HA-native trigger/condition machinery while preserving notification lifecycle."""
+
+    defer_before_start = False
+
+    def _waiting_for_start(self) -> bool:
+        return getattr(self.hass, "state", None) is CoreState.starting or (
+            self.defer_before_start and self.hass.state is CoreState.not_running
+        )
 
     async def _async_check_observation_access(self, record: NotificationRecord) -> None:
         await async_validate_observation_access(self.hass, record.definition, record.owner_id)
@@ -133,6 +148,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                     record.id,
                     err,
                 )
+        self._refresh_repair_issue()
         if needs_save:
             await self.store.async_save()
 
@@ -165,25 +181,95 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if is_admin or (user_id is not None and item.get("owner_id") == user_id)
         ]
 
-    async def async_recover(
-        self, record_id: str, definition: dict[str, Any], user_id: str | None, is_admin: bool
-    ) -> dict[str, Any]:
-        """Repair a quarantined watch, preserving its ID and original ownership."""
-        async with self._lock(f"quarantine:{record_id}"):
-            item = next(
-                (item for item in self.store.invalid_records if item.get("id") == record_id), None
+    def _refresh_repair_issue(self) -> None:
+        """One anonymous issue, without disclosing names or entity IDs."""
+        needed = bool(self.store.invalid_records) or any(
+            runtime.retry_delay >= 20 for runtime in self._runtimes.values()
+        )
+        if needed == getattr(self, "_repair_issue", False):
+            return
+        self._repair_issue = needed
+        if needed:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                "watch_attention",
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="watch_attention",
             )
-            if item is None or not (
-                is_admin or (user_id is not None and item.get("owner_id") == user_id)
-            ):
-                raise NotFound("Quarantined notification was not found")
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, "watch_attention")
+
+    def _broadcast(self, event: str, record: NotificationRecord | None, record_id: str) -> None:
+        if getattr(self, "_repair_issue", False):
+            self._refresh_repair_issue()
+        super()._broadcast(event, record, record_id)
+
+    def _quarantined_item(
+        self, record_id: str, user_id: str | None, is_admin: bool
+    ) -> dict[str, Any]:
+        self.require_available()
+        item = next(
+            (item for item in self.store.invalid_records if item.get("id") == record_id), None
+        )
+        if item is None or not (
+            is_admin or (user_id is not None and item.get("owner_id") == user_id)
+        ):
+            raise NotFound("Quarantined notification was not found")
+        return item
+
+    async def async_delete_quarantined(
+        self, record_id: str, user_id: str | None, is_admin: bool
+    ) -> None:
+        """Only remove the selected invalid record. History follows retention."""
+        async with self._lock(f"quarantine:{record_id}"):
+            item = self._quarantined_item(record_id, user_id, is_admin)
+            self.store.invalid_records.remove(item)
+            reason = self.store.invalid_reasons.pop(record_id, None)
+            try:
+                if await self.store.async_save() is False:
+                    raise HomeAssistantError("Could not save the deletion")
+            except BaseException:
+                self.store.invalid_records.append(item)
+                if reason is not None:
+                    self.store.invalid_reasons[record_id] = reason
+                await self._async_save_transition()
+                raise
+            self._refresh_repair_issue()
+            self.broadcast_reload()
+
+    async def async_recover(
+        self,
+        record_id: str,
+        definition: dict[str, Any],
+        user_id: str | None,
+        is_admin: bool,
+        *,
+        take_ownership: bool = False,
+    ) -> dict[str, Any]:
+        """Keep the original owner unless an active admin explicitly adopts an orphan."""
+        async with self._lock(f"quarantine:{record_id}"):
+            item = self._quarantined_item(record_id, user_id, is_admin)
             if record_id in self.store.records:
                 raise DefinitionError("id", "a live record already uses this ID")
             owner_id = item.get("owner_id")
             if owner_id is not None and (not isinstance(owner_id, str) or not owner_id.strip()):
                 raise DefinitionError("owner_id", "cannot restore a watch with an invalid owner")
+            if take_ownership:
+                admin = (
+                    await self.hass.auth.async_get_user(user_id) if is_admin and user_id else None
+                )
+                if admin is None or not admin.is_admin or not admin.is_active:
+                    raise DefinitionError(
+                        "owner_id", "only an active administrator can take ownership"
+                    )
+                if owner_id is None or await self.hass.auth.async_get_user(owner_id) is not None:
+                    raise DefinitionError("owner_id", "only a deleted user's watch can be adopted")
+                owner_id = user_id
             normalized = await self._async_validate_definition_for_owner(definition, owner_id)
             validate_service_targets(normalized)
+            self._check_new_deadline(normalized)
             record = NotificationRecord.create(normalized, owner_id)
             record.id = record_id
             record.enabled = bool(normalized.pop("enabled", True))
@@ -216,11 +302,12 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             self._add_history(
                 record, "recovered", "Quarantined notification repaired; progress reset"
             )
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
+        self._refresh_repair_issue()
         if self.store.records.get(record_id) is record:
             self._broadcast("recovered", record, record.id)
-        if cancelled is not None:
-            raise cancelled
+        if deferred_error is not None:
+            raise deferred_error
         return record.public_dict(dt_util.now())
 
     async def async_shutdown(self, *, save: bool = True) -> None:
@@ -228,13 +315,21 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             unsubscribe()
             self._retention_unsubscribe = None
         await super().async_shutdown(save=save)
+        if getattr(self, "_repair_issue", False):
+            ir.async_delete_issue(self.hass, DOMAIN, "watch_attention")
+            self._repair_issue = False
 
     async def _async_prepare_runtime(
         self, candidate: NotificationRecord, *, allow_current: bool = False
     ) -> RuntimeSubscriptions | None:
         """Attach against a detached runtime. Callbacks ignore it until publication."""
         self.require_available()
-        if not candidate.enabled or candidate.paused or candidate.expiry_handled():
+        if (
+            self._waiting_for_start()
+            or not candidate.enabled
+            or candidate.paused
+            or candidate.expiry_handled()
+        ):
             return None
         await self._async_check_observation_access(candidate)
         self.require_available()
@@ -254,6 +349,48 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             raise
         return runtime
 
+    def _track_continuous_match(
+        self, runtime: RuntimeSubscriptions, definition: dict[str, Any], index: int
+    ) -> None:
+        """A new sensor reading need not end a previously delivered duration."""
+        key = str(index)
+        attribute = definition.get("attribute")
+
+        def matches(state: State) -> bool:
+            if definition["type"] == "numeric_state":
+                return numeric_matches(numeric_value(state, attribute), definition)
+            value = state_value(state, attribute)
+            return (
+                value is not None and not is_unknown_state(value) and value == definition.get("to")
+            )
+
+        @callback
+        def changed(event: Event) -> None:
+            if (
+                runtime.cancelled
+                or not runtime.ready
+                or self._runtimes.get(runtime.notification_id) is not runtime
+            ):
+                return
+            record = self.store.records.get(runtime.notification_id)
+            if record is None or key not in record.duration_matches:
+                return
+            old, new = event.data.get("old_state"), event.data.get("new_state")
+            if old is None or new is None or not matches(old) or not matches(new):
+                return
+            previous = old.last_updated if attribute else old.last_changed
+            current = new.last_updated if attribute else new.last_changed
+            proof = parse_datetime(record.duration_matches[key])
+            # Only extend a continuous chain. A gap must start a fresh timer.
+            # The next normal save (including unload) checkpoints this update.
+            if proof is not None and previous <= proof < current:
+                stamp = current.isoformat()
+                record.duration_matches = {**record.duration_matches, key: stamp}
+                if group := self._delivery_store().get((record.id, record.revision)):
+                    group.extend_duration(key, previous.isoformat(), stamp)
+
+        runtime.add(async_track_state_change_event(self.hass, [definition["entity_id"]], changed))
+
     def _seed_current_duration(
         self,
         runtime: RuntimeSubscriptions,
@@ -264,6 +401,15 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         projected = legacy_trigger_view(definition)
         if projected is None:
             return
+        # A reload is not a new edge if this exact state already delivered.
+        record = self.store.records.get(runtime.notification_id)
+        if record and projected.get("entity_id"):
+            state = self.hass.states.get(projected["entity_id"])
+            accepted_at = parse_datetime(record.duration_matches.get(str(index)))
+            if state is not None and accepted_at is not None:
+                since = state.last_updated if projected.get("attribute") else state.last_changed
+                if since <= accepted_at:
+                    return
         if not is_native_trigger(definition):
             super()._seed_current_duration(runtime, projected, index, accepted)
             return
@@ -315,6 +461,42 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         source = record.definition.get("resolve_when")
         return legacy_trigger_view(source) if isinstance(source, dict) else None
 
+    def _defer_attachment(
+        self,
+        record: NotificationRecord,
+        runtime: RuntimeSubscriptions,
+        allow_current: bool,
+        restore: bool,
+    ) -> None:
+        """Keep the original start policy through startup, retries and cosmetic edits."""
+        runtime.awaiting_attachment = True
+
+        @callback
+        def start(_: HomeAssistant | datetime) -> None:
+            if runtime.cancelled or not runtime.awaiting_attachment:
+                return
+            # Eager rebuild may cancel the old runtime inside this callback.
+            # HA has already consumed its one-shot listener at that point.
+            runtime.awaiting_attachment = False
+            self._schedule_task(
+                self._async_start_watching(
+                    record, runtime, allow_current=allow_current, restore=restore
+                )
+            )
+
+        unsubscribe = (
+            async_call_later(self.hass, runtime.retry_delay, start)
+            if runtime.retry_delay
+            else async_at_started(self.hass, start)
+        )
+
+        def cancel_pending() -> None:
+            if runtime.awaiting_attachment:
+                runtime.awaiting_attachment = False
+                unsubscribe()
+
+        runtime.add(cancel_pending)
+
     async def async_rebuild(
         self,
         record: NotificationRecord,
@@ -341,7 +523,9 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         if current_record is not record or current_record.revision != revision:
             return
         self._clear_correlation(record.id)
-        if old := self._runtimes.pop(record.id, None):
+        old = self._runtimes.pop(record.id, None)
+        delay = old.retry_delay if old else 0
+        if old:
             old.cancel()
         runtime = RuntimeSubscriptions(self.hass, record.id, record.revision)
         self._runtimes[record.id] = runtime
@@ -350,11 +534,43 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             if not await self._async_setup_window(record, runtime):
                 return
 
-            await self._async_attach_observers(
-                record, runtime, allow_current, prove_current_durations
-            )
+            if self._waiting_for_start():
+                self._defer_attachment(record, runtime, allow_current, prove_current_durations)
+                return
+
+            try:
+                await self._async_attach_observers(
+                    record, runtime, allow_current, prove_current_durations
+                )
+            except (DefinitionError, HomeAssistantError, KeyError) as err:
+                # Validation succeeded earlier. An unavailable observer during
+                # restoration must not permanently quarantine its definition.
+                if not prove_current_durations and not isinstance(err, CalendarAttachmentError):
+                    raise
+                if self._runtimes.get(record.id) is not runtime or runtime.cancelled:
+                    return
+                runtime.cancel()
+                retry = RuntimeSubscriptions(self.hass, record.id, revision)
+                self._runtimes[record.id] = retry
+                retry.retry_delay = min(300, max(5, delay * 2))
+                record.status = "retrying"
+                self._refresh_repair_issue()
+                if not delay:
+                    _LOGGER.warning("Will retry attaching watch %s: %s", record.id, err)
+                if not await self._async_setup_window(record, retry):
+                    return
+
+                self._defer_attachment(record, retry, allow_current, prove_current_durations)
+                self._broadcast("updated", record, record.id)
+                return
             if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
                 return
+            self._refresh_repair_issue()
+            if record.status == "retrying":
+                record.status = "active" if record.active_occurrence else "watching"
+                await self.store.async_save()
+                if runtime.cancelled or not self._revision_live(record, revision):
+                    return
             if record.definition.get("resolve_when"):
                 await self._async_resolve_if_current(record)
                 if runtime.cancelled or self._runtimes.get(record.id) is not runtime:
@@ -391,7 +607,6 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             def accepted(
                 context: dict[str, Any],
                 record_id: str = record.id,
-                revision: int = record.revision,
                 *,
                 native_variables: dict[str, Any] | None = None,
             ) -> None:
@@ -402,7 +617,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 ):
                     self._schedule_task(
                         self._async_trigger(
-                            record_id, revision, context, native_variables=native_variables
+                            record_id, runtime.revision, context, native_variables=native_variables
                         )
                     )
 
@@ -414,6 +629,15 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
                 attach_trigger(runtime, definition, index, accepted)
 
             projected = legacy_trigger_view(definition)
+            if (
+                projected
+                and projected.get("for")
+                and (
+                    projected["type"] == "numeric_state"
+                    or (projected["type"] == "state" and projected.get("attribute"))
+                )
+            ):
+                self._track_continuous_match(runtime, projected, index)
             if projected is not None and (
                 prove_current_durations
                 or (
@@ -429,14 +653,13 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
             def resolved(
                 context: dict[str, Any],
                 record_id: str = record.id,
-                revision: int = record.revision,
             ) -> None:
                 if (
                     runtime.ready
                     and not runtime.cancelled
                     and self._runtimes.get(record_id) is runtime
                 ):
-                    self._schedule_task(self._async_resolve(record_id, revision, context))
+                    self._schedule_task(self._async_resolve(record_id, runtime.revision, context))
 
             resolution_index = len(record.definition["triggers"])
             if is_native_trigger(resolve_definition):
@@ -472,14 +695,20 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         record = self.store.records.get(record_id)
         if record is None or record.revision != revision or not record.enabled or record.paused:
             return
-        if not await self._async_authorize_occurrence(record, revision):
+        # Owner lookup can suspend or finish out of order. Use the local
+        # observation time for window membership, before any permission wait.
+        observed_at = dt_util.now()
+        observer = self._runtimes.get(record_id) if trigger.get("type") != "manual" else None
+        authorized = await self._async_authorize_callback(record, revision, observer)
+        if authorized is None:
             return
+        revision = authorized
 
         final_trigger = trigger
         if trigger.get("type") != "manual" and record.definition.get("match", "any") != "any":
             if not record.enabled or record.paused:
                 return
-            correlated = self._correlate_trigger(record, trigger)
+            correlated = self._correlate_trigger(record, trigger, observed_at)
             if correlated is None:
                 return
             final_trigger = correlated
@@ -504,7 +733,7 @@ class LifecycleNotificationManager(LegacyLifecycleNotificationManager):
         trigger_token = CURRENT_TRIGGER.set(condition_trigger)
         checker_token = CURRENT_CONDITION_CHECKERS.set(checkers)
         try:
-            await NotificationManager._async_trigger(self, record_id, revision, final_trigger)
+            await self._async_process_trigger(record_id, revision, final_trigger, observed_at)
         finally:
             CURRENT_CONDITION_CHECKERS.reset(checker_token)
             CURRENT_TRIGGER.reset(trigger_token)

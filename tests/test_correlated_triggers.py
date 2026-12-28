@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 from custom_components.conditional_notifications.lifecycle import (
@@ -190,3 +191,26 @@ def test_out_of_hours_trigger_cannot_complete_a_pair_after_opening():
     assert instance._correlate_trigger(watch, first, opening - timedelta(seconds=1)) is None
     assert instance._correlate_trigger(watch, second, opening) is None
     assert instance._correlate_trigger(watch, first, opening + timedelta(seconds=1))
+
+
+def test_correlation_orders_times_across_repeated_dst_hour():
+    instance, watch = manager(), record()
+    dublin = ZoneInfo("Europe/Dublin")
+    first = datetime(2026, 10, 25, 1, 59, 55, tzinfo=dublin, fold=0)
+    second = datetime(2026, 10, 25, 1, 0, 5, tzinfo=dublin, fold=1)
+    assert second.timestamp() - first.timestamp() == 10
+    assert instance._correlate_trigger(watch, trigger(0, "door"), first) is None
+    combined = instance._correlate_trigger(watch, trigger(1, "motion"), second)
+    assert combined["correlation"]["first_trigger_at"] == first.isoformat()
+    assert combined["correlation"]["last_trigger_at"] == second.isoformat()
+
+
+def test_delayed_signal_cannot_replace_newer_match_in_same_slot():
+    instance, watch = manager(), record()
+    start = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
+    instance._correlate_trigger(watch, trigger(0, "newer"), start + timedelta(seconds=20))
+    instance._correlate_trigger(watch, trigger(0, "older"), start)
+    combined = instance._correlate_trigger(
+        watch, trigger(1, "motion"), start + timedelta(seconds=40)
+    )
+    assert combined["matched_triggers"][0]["entity_id"] == "newer"

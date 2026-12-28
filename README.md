@@ -170,7 +170,7 @@ message: The door and hall motion were both detected within 30 seconds.
 repeat_policy: every
 ```
 
-With `match: all_within`, every configured trigger must occur within the chosen window. The order does not matter. If one signal becomes too old before the others occur, it is discarded from the current correlation window.
+With `match: all_within`, every configured trigger must occur within the chosen window. The order does not matter. The window uses the time each signal arrived, even when permission checks finish out of order or the clocks go back. If one signal becomes too old before the others occur, it is discarded from the current correlation window.
 
 ### Notify me when the front door opens, but only while I am away
 
@@ -354,7 +354,7 @@ Example:
 
 ### Debounce
 
-Debounce helps ignore or collapse rapid repeated changes which happen close together.
+Debounce suppresses rapid repeated matches. A trigger rejected by a condition does not start the debounce interval.
 
 This can be useful for noisy sensors or events which may fire several times in quick succession.
 
@@ -370,7 +370,7 @@ If the state stops matching before the duration is reached, the pending occurren
 
 ### Availability and expiry
 
-The deadline continues to run while a watch is paused. Each deadline is handled once, including across reloads. Changing the title, pausing or toggling an expired watch cannot send the expiry message again. Set a new future deadline or remove the expired deadline to watch again.
+New watches and duplicates need a future expiry or no expiry. A paused or disabled watch still expires on schedule, without a no-event message. Expiring an active occurrence clears its local persistent notification when **Clear on resolve** is enabled. Each deadline is handled once, including across reloads. Changing the title, pausing or toggling an expired watch cannot send the expiry message again. Set a new future deadline or remove the expired deadline to watch again.
 
 You can limit when a notification is active using:
 
@@ -536,6 +536,7 @@ Conditional Notifications provides Home Assistant actions under the `conditional
 - `delete`
 - `pause`
 - `resume`
+- `rearm`
 - `enable`
 - `disable`
 - `duplicate`
@@ -626,7 +627,7 @@ History is bounded by both age and a maximum record count. Age retention is also
 
 Use **Inactive** to find watches that need attention. **Enable** resumes a disabled watch after a permissions or configuration problem has been corrected. It keeps the count and any pending resolution. Once a watch has used its last slot and finished resolving, use **Re-arm** in Details to start a fresh cycle. Edit an expired watch's deadline to start watching again.
 
-The optional `sensor.conditional_notifications_active` entity contains only small summary information. Conditional notification definitions are not stored in that entity's attributes or written into Recorder rows.
+The optional **Active** sensor (often `sensor.active` on a fresh install, check the integration’s Entities page for its assigned ID) contains only small summary information. Conditional notification definitions are not stored in that entity's attributes or written into Recorder rows.
 
 ## Multiple users and security
 
@@ -689,7 +690,19 @@ Reload the integration if necessary.
 
 ### A notification disappeared after reload
 
-The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. If a damaged field needs a new format, the editor shows the original value for comparison. Review the changes and correct or remove any incomplete rows before saving. A successful repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
+The panel shows a **notifications need repair** notice for quarantined records visible to your account. Select **Inspect and repair**, correct the definition, and save. If a damaged field needs a new format, the editor shows the original value for comparison. Review the changes and correct or remove any incomplete rows before saving. Before saving a repair, remove any past deadline or choose a future one. A standard repair preserves the original owner and begins a fresh observation cycle. The watch keeps its ID unless that ID was missing, invalid or duplicated. In those cases the integration assigns a new ID so the repair cannot overwrite another watch. Validation failures leave the original quarantined record intact. Diagnostics include the quarantine count without including definitions or notification content.
+
+An owner or administrator can permanently delete a quarantined watch after confirmation. Its history follows the normal retention settings. If the owner account was deleted, an active administrator can choose **Repair as my own**. Carefully review the templates, triggers and destinations before saving because the repaired definition will run with your permissions. An existing account, including an inactive one, cannot be replaced this way. Home Assistant Repairs flags quarantined watches and repeated attachment failures without listing private watch details.
+
+The panel and voice tools warn about explicit entity IDs that are not visible or have not loaded. This does not block saving. Check the ID if the entity remains missing after startup.
+
+Repeated condition failures for the same watch are grouped into one history entry with a count, first and last times, and the most recent condition results if content retention is enabled. The first rejection is saved immediately. Further updates in the same burst are saved at most once per five seconds unless another change flushes the store.
+
+### Removing the integration
+
+Reloads and restarts keep watches and history. By default, removing and re-adding the integration also restores stored watches, which can resume sending. To erase the integration’s stored watches, quarantined definitions and history, enable **Permanently delete all saved watches and history when removing this integration** in its options before removing it. Existing Home Assistant backups are unaffected.
+
+After upgrading, refresh any open panel tabs so they load the new version of all panel modules.
 
 Malformed trigger or condition entries remain visible as incomplete fields that require correction. If delivery settings were malformed, compare the original values shown in the editor with the corrected destinations and confirm that you have reviewed them. The editor holds its submitted values while a save is pending.
 
@@ -705,11 +718,15 @@ The following details are mainly relevant to developers, contributors, or anyone
 
 Conditional Notifications stores its records in Home Assistant's versioned storage. Runtime listeners and timers are reconstructed when the config entry is loaded.
 
-If Home Assistant cannot write the store, check **Settings → System → Repairs** and the Home Assistant logs. Recent changes remain in memory and may be lost on restart. If a watch cannot save its occurrence count, it skips that send and releases the slot. The watch also skips resolution and expiry messages when it cannot save those changes. After correcting storage, save a watch to verify that the warning clears. This does not replay missed messages.
+If Home Assistant cannot write the store, check **Settings → System → Repairs** and the Home Assistant logs. Recent changes remain in memory and may be lost on restart. If a change was applied but the save was unconfirmed, check the current watch list before taking further action. Repeating a create or duplicate request can add a second watch. The WebSocket API and voice tools report `storage_unconfirmed` for these changes. If a watch cannot save its occurrence count, it skips that send and releases the slot. The watch also skips resolution and expiry messages when it cannot save those changes. After correcting storage, save a watch to verify that the warning clears. This does not replay missed messages.
 
 The `conditional_notifications/history` WebSocket command still returns an array when no paging options are supplied. A `limit` of 1–200 or a cursor requests a page containing `items`, `total`, `next_cursor` and `reset`. Use `before` for older entries or `since` for newer ones, passing an event ID. The server applies ownership filters first. Replace cached rows when `reset` is true.
 
-Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Editing or deleting a record invalidates its previous listeners and pending duration callback.
+Each notification record has its own lock and revision number. Runtime cancellation also invalidates late attachment results and immediately removes late subscriptions. Changing the trigger rules or deleting a watch invalidates its previous listeners. Cosmetic changes preserve pending trigger and auto-resolution timers, including when a watch is waiting for startup or a calendar retry. A scheduled start honors **Match current state**.
+
+Restored watches attach observers after Home Assistant starts. If an observer such as a calendar is temporarily unavailable, its watch shows **Retrying** and retries after 5 seconds, doubling the interval up to 5 minutes. An expiry during retry does not send a no-event message.
+
+Missing and unavailable notification entities count as failed targets. A provider timeout means delivery is uncertain. The watch retains the slot to avoid repeating an alert that might already have arrived. **Last delivery** in Details shows the latest channel results, including resolution and no-event expiry messages. History distinguishes partial delivery from total failure and unconfirmed timeouts. Follow-up messages do not consume additional occurrences.
 
 The integration saves the occurrence count before calling providers. It releases that slot on a known total failure. If shutdown interrupts provider dispatch, a channel might already have accepted the message. History records the interruption and the count stays reserved to avoid duplicate sends. A crash after reservation also retains that count. The integration does not automatically retry delivery.
 

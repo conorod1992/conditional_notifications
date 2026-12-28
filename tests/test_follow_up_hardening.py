@@ -75,6 +75,7 @@ async def test_user_owned_delivery_preserves_context_and_blocks_legacy_services(
         auth=SimpleNamespace(
             async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=False))
         ),
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
         services=SimpleNamespace(async_call=async_call),
     )
     record = SimpleNamespace(

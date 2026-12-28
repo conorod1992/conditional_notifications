@@ -585,6 +585,9 @@ class ConditionalNotificationsPanel extends BasePanel {
         if (this.editor.recovering) {
           await this.hass.callWS({
             type: "conditional_notifications/recover",
+            ...(this.editor.original?.takeOwnership
+              ? { take_ownership: true }
+              : {}),
             notification_id: this.editor.id,
             definition,
           });
@@ -613,6 +616,16 @@ class ConditionalNotificationsPanel extends BasePanel {
         await this.refresh(true);
       } catch (error) {
         if (this.editor !== submitted) return;
+        if (error?.code === "storage_unconfirmed") {
+          // HA has already applied this change. Resubmitting can create a duplicate.
+          this.dirty = false;
+          this.editorSaving = false;
+          this._conditionalNotificationsSavePromise = undefined;
+          this.closeEditor(true);
+          this.showToast(error.message);
+          await this.refresh(true);
+          return;
+        }
         if (error?.code === "invalid_definition") {
           const message = error.message || String(error);
           const separator = message.indexOf(":");

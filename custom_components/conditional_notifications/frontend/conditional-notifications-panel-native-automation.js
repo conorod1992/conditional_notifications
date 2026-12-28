@@ -373,6 +373,28 @@ function normalizeNativeAutomationLayout(selector) {
   }
 }
 
+function minimumDuration(panel, value) {
+  if (!value) return "";
+  if (typeof value === "string" && /^\d+:\d\d(?::\d\d)?$/.test(value))
+    return ` for ${value}`;
+  if (typeof value === "object") {
+    const factors = {
+      days: 86400,
+      hours: 3600,
+      minutes: 60,
+      seconds: 1,
+      milliseconds: 0.001,
+    };
+    value = Object.entries(value).reduce(
+      (sum, [key, part]) => sum + factors[key] * Number(part),
+      0,
+    );
+  }
+  return Number.isFinite(Number(value)) && Number(value) > 0
+    ? ` for ${panel.duration(Number(value))}`
+    : "";
+}
+
 function entityLabel(instance, entityId) {
   if (!entityId) return "an entity";
   const state = instance.hass?.states?.[entityId];
@@ -443,11 +465,25 @@ class ConditionalNotificationsPanel extends BasePanel {
     const entity = Array.isArray(trigger.entity_id)
       ? trigger.entity_id.join(", ")
       : trigger.entity_id;
+    const duration = minimumDuration(this, trigger.for);
     if (kind === "state") {
-      return `${entityLabel(this, entity)} changes${trigger.to !== undefined ? ` to ${Array.isArray(trigger.to) ? trigger.to.join(" or ") : trigger.to}` : ""}`;
+      return `${entityLabel(this, entity)} changes${trigger.to !== undefined ? ` to ${Array.isArray(trigger.to) ? trigger.to.join(" or ") : trigger.to}` : ""}${duration}`;
     }
-    if (kind === "numeric_state")
-      return `${entityLabel(this, entity)} crosses its configured numeric threshold`;
+    if (kind === "numeric_state") {
+      const unit =
+        trigger.attribute || trigger.value_template
+          ? null
+          : this.hass?.states?.[entity]?.attributes?.unit_of_measurement;
+      const limits = ["above", "below"]
+        .filter((key) => trigger[key] !== null && trigger[key] !== undefined)
+        .map((key) => {
+          const value = trigger[key];
+          if (typeof value === "string" && value.includes("{"))
+            return `${key} a configured threshold`;
+          return `${key} ${value}${unit && Number.isFinite(Number(value)) ? " " + unit : ""}`;
+        });
+      return `${entityLabel(this, entity)} crosses ${limits.join(" and ") || "its configured numeric threshold"}${duration}`;
+    }
     if (kind === "zone")
       return `${entityLabel(this, entity)} ${trigger.event || "changes zone at"} ${entityLabel(this, trigger.zone)}`;
     if (kind === "event")
@@ -464,6 +500,26 @@ class ConditionalNotificationsPanel extends BasePanel {
     const preview = super.preview(definition);
     if (definition.resolve_when?.enabled === false)
       preview.resolution = "Automatic resolution is disabled";
+    const ids = [
+      ...(definition.triggers || []),
+      ...(definition.conditions || []),
+      definition.resolve_when,
+    ]
+      .filter((row) => row && row.enabled !== false)
+      .flatMap((row) => row.entity_id || []);
+    const missing = [
+      ...new Set(
+        ids.filter(
+          (id) =>
+            typeof id === "string" &&
+            /^[a-z0-9_]+[.][a-z0-9_]+$/.test(id) &&
+            this.hass?.states &&
+            !this.hass.states[id],
+        ),
+      ),
+    ];
+    if (missing.length)
+      preview.entities = `Not visible or not loaded. Check ${missing.join(", ")}.`;
     const hasNativeState = (definition.triggers || []).some(
       (row) => (row?.trigger || row?.platform) === "state",
     );

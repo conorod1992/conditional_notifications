@@ -45,7 +45,10 @@ def test_companion_options_survive_default_target_merge() -> None:
 @pytest.mark.asyncio
 async def test_modern_notify_entity_does_not_receive_unsupported_companion_data() -> None:
     async_call = AsyncMock()
-    hass = SimpleNamespace(services=SimpleNamespace(async_call=async_call))
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
+        services=SimpleNamespace(async_call=async_call),
+    )
     record = SimpleNamespace(
         id="record-id",
         definition={
@@ -76,7 +79,10 @@ async def test_modern_notify_entity_does_not_receive_unsupported_companion_data(
 @pytest.mark.asyncio
 async def test_legacy_mobile_service_receives_only_bounded_companion_data() -> None:
     async_call = AsyncMock()
-    hass = SimpleNamespace(services=SimpleNamespace(async_call=async_call))
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
+        services=SimpleNamespace(async_call=async_call),
+    )
     record = SimpleNamespace(
         id="record-id",
         definition={
@@ -131,7 +137,10 @@ async def test_delivery_targets_run_concurrently() -> None:
             all_started.set()
         await release.wait()
 
-    hass = SimpleNamespace(services=SimpleNamespace(async_call=async_call))
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
+        services=SimpleNamespace(async_call=async_call),
+    )
     record = SimpleNamespace(
         id="record-id",
         definition={
@@ -160,7 +169,10 @@ async def test_concurrent_delivery_failure_does_not_cancel_siblings() -> None:
         if service == "broken":
             raise RuntimeError("provider unavailable")
 
-    hass = SimpleNamespace(services=SimpleNamespace(async_call=async_call))
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
+        services=SimpleNamespace(async_call=async_call),
+    )
     record = SimpleNamespace(
         id="record-id",
         definition={

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any, override
 
 import voluptuous as vol
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
@@ -14,9 +15,10 @@ from homeassistant.util.json import JsonObjectType
 
 from .const import DOMAIN, NAME
 from .lifecycle import LifecycleNotificationManager
-from .manager import AmbiguousReference, NotFound
+from .manager import AmbiguousReference, NotFound, StorageUnconfirmed
 from .models import NotificationRecord
 from .security import MutationForbidden, require_mutation_access
+from .validation import DefinitionError
 
 _TRIGGER_SCHEMA = vol.Schema(
     {
@@ -96,7 +98,12 @@ class _Tool(llm.Tool):
     ) -> llm.ToolResult | JsonObjectType:
         """Use structured tool responses when supported by Home Assistant."""
         self.manager.require_available()
-        data = await self._async_execute(hass, tool_input, llm_context)
+        try:
+            data = await self._async_execute(hass, tool_input, llm_context)
+        except DefinitionError as err:
+            data = {"error": "invalid_definition", "field": err.field, "message": err.message}
+        except StorageUnconfirmed as err:
+            data = {"error": "storage_unconfirmed", "message": str(err), "applied": True}
         if hasattr(llm, "ToolResult"):
             return llm.ToolResult(data=data, error=bool(data.get("error")))
         return data
@@ -140,6 +147,43 @@ class _Tool(llm.Tool):
             return {"error": "forbidden", "message": str(err)}
 
 
+async def _with_entity_warnings(
+    hass: HomeAssistant, result: JsonObjectType, user_id: str | None
+) -> JsonObjectType:
+    """Only check explicit entity IDs visible to this caller, never event payloads."""
+    definition = result.get("definition")
+    if not isinstance(definition, dict):
+        return result
+    caller = await hass.auth.async_get_user(user_id) if user_id else None
+    if user_id and (caller is None or not caller.is_active):
+        return result
+    missing = set()
+    for row in [
+        *definition.get("triggers", []),
+        *definition.get("conditions", []),
+        definition.get("resolve_when"),
+    ]:
+        if not isinstance(row, dict) or row.get("enabled") is False:
+            continue
+        ids = row.get("entity_id")
+        for entity in ids if isinstance(ids, list) else [ids]:
+            if not isinstance(entity, str) or "." not in entity or "{" in entity:
+                continue
+            if (
+                caller
+                and not caller.is_admin
+                and not caller.permissions.check_entity(entity, POLICY_READ)
+            ):
+                continue
+            if hass.states.get(entity) is None:
+                missing.add(entity)
+    if missing:
+        result["warnings"] = [
+            "Check entity IDs that are not currently loaded: " + ", ".join(sorted(missing))
+        ]
+    return result
+
+
 class CreateTool(_Tool):
     name = "CreateConditionalNotification"
     description = "Create a bounded event-driven notification from a normalized definition; never submit automation YAML."
@@ -150,7 +194,8 @@ class CreateTool(_Tool):
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         user_id, _ = await self.identity(hass, llm_context)
-        return await self.manager.async_create(tool_input.tool_args["definition"], user_id)
+        result = await self.manager.async_create(tool_input.tool_args["definition"], user_id)
+        return await _with_entity_warnings(hass, result, user_id)
 
 
 class ListTool(_Tool):
@@ -210,11 +255,11 @@ class UpdateTool(_Tool):
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         record = await self.record(hass, tool_input.tool_args, llm_context, write=True)
-        return (
-            record
-            if isinstance(record, dict)
-            else await self.manager.async_update(record, tool_input.tool_args["changes"])
-        )
+        if isinstance(record, dict):
+            return record
+        user_id, _ = await self.identity(hass, llm_context)
+        result = await self.manager.async_update(record, tool_input.tool_args["changes"])
+        return await _with_entity_warnings(hass, result, user_id)
 
 
 class ActionTool(_Tool):

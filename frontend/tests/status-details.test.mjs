@@ -141,3 +141,10 @@ test("a stopped watch on its last slot can resume waiting for resolution", () =>
   assert.match(panel.watchControl(waiting), /data-action="enable"/);
   assert.equal(panel.watchControl({...waiting, active_occurrence:false}), "");
 });
+
+test("cards distinguish partial and uncertain delivery", () => {
+  const ok = { success: true };
+  const failed = { success: false };
+  assert.match(panel.renderCard(record({last_delivery:[ok, failed]})), /1 of 2 delivery channels succeeded/);
+  assert.match(panel.renderCard(record({last_delivery:[{...failed,uncertain:true}]})), /1 timed out/);
+});

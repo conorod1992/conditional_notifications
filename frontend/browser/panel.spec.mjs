@@ -884,3 +884,128 @@ for (const view of ["history", "details"]) {
     expect(requests[1].since).toBeUndefined();
   });
 }
+
+test("quarantine deletion needs confirmation and disappears on refresh", async ({
+  page,
+}) => {
+  await boot(page, {
+    admin: false,
+    quarantined: [
+      {
+        id: "bad",
+        owner_id: "user",
+        name: "Damaged",
+        definition: definition(),
+      },
+    ],
+  });
+  await page.getByText("1 notification(s) need repair").click();
+  await expect(page.getByText("Repair as my own")).toHaveCount(0);
+  const remove = page.getByRole("button", { name: "Delete quarantined watch" });
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await remove.click();
+  await expect(remove).toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await remove.click();
+  await expect(page.locator(".quarantine-warning")).toHaveCount(0);
+  expect(
+    await page.evaluate(() =>
+      window.calls
+        .filter((c) => c.type.endsWith("/delete_quarantined"))
+        .map((c) => c.notification_id),
+    ),
+  ).toEqual(["bad"]);
+});
+test("admin can explicitly request ownership during quarantine repair", async ({
+  page,
+}) => {
+  await boot(page, {
+    deliveryDefaults: {
+      persistent_notification: false,
+      notify_services: ["mobile_app_phone"],
+    },
+    quarantined: [
+      {
+        id: "orphan",
+        owner_id: "gone",
+        name: "Missing owner",
+        definition: definition(),
+      },
+    ],
+  });
+  await page.getByText("1 notification(s) need repair").click();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Repair as my own" }).click();
+  const preview = await page.evaluate(() =>
+    window.panel.preview(window.panel.editor.definition),
+  );
+  expect(preview.destinations).toContain("mobile_app_phone");
+  await page.locator("#save-editor").click();
+  expect(
+    await page.evaluate(() =>
+      window.calls.find((c) => c.type.endsWith("/recover")),
+    ),
+  ).toMatchObject({ notification_id: "orphan", take_ownership: true });
+});
+test("native review includes thresholds, duration, units and missing entity advice", async ({
+  page,
+}) => {
+  await boot(page);
+  const preview = await page.evaluate(() => {
+    window.panel.hass.states["sensor.test"] = {
+      attributes: { unit_of_measurement: "°C" },
+    };
+    return window.panel.preview({
+      triggers: [
+        {
+          trigger: "numeric_state",
+          entity_id: "sensor.test",
+          above: 0,
+          below: 30,
+          for: { minutes: 5 },
+        },
+        {
+          trigger: "state",
+          entity_id: "binary_sensor.typo",
+          to: "on",
+          for: 60,
+        },
+      ],
+    });
+  });
+  expect(preview.watching).toContain(
+    "above 0 °C and below 30 °C for 5 minutes",
+  );
+  expect(preview.watching).toContain("on for 1 minute");
+  expect(preview.entities).toContain("binary_sensor.typo");
+  expect(preview.entities).not.toContain("sensor.test");
+});
+
+test("applied changes with unconfirmed storage are not offered for resubmission", async ({
+  page,
+}) => {
+  await boot(page, { records: [record()] });
+  await page.locator('[data-edit="one"]').click();
+  await page.evaluate(() => {
+    const call = window.panel.hass.callWS;
+    window.panel.hass.callWS = async (request) => {
+      if (request.type.endsWith("/update"))
+        throw {
+          code: "storage_unconfirmed",
+          message:
+            "Change applied in memory, but storage did not confirm the save.",
+        };
+      return call(request);
+    };
+  });
+  await page.locator("#save-editor").click();
+  await expect(page.locator(".dialog")).toHaveCount(0);
+  await expect(page.locator(".toast")).toContainText("storage did not confirm");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => window.calls.filter((row) => row.type.endsWith("/list")).length,
+      ),
+    )
+    .toBeGreaterThan(1);
+});

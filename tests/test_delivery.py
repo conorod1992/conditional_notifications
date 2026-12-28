@@ -28,7 +28,10 @@ def test_merge_delivery_keeps_entity_legacy_and_satellite_channels() -> None:
 @pytest.mark.asyncio
 async def test_notify_entity_uses_send_message_target() -> None:
     async_call = AsyncMock()
-    hass = SimpleNamespace(services=SimpleNamespace(async_call=async_call))
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
+        services=SimpleNamespace(async_call=async_call),
+    )
     record = SimpleNamespace(
         id="record-id",
         definition={
@@ -55,7 +58,10 @@ async def test_notify_entity_uses_send_message_target() -> None:
 @pytest.mark.asyncio
 async def test_assist_satellite_uses_announce_and_speaks_message_only() -> None:
     async_call = AsyncMock()
-    hass = SimpleNamespace(services=SimpleNamespace(async_call=async_call))
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(state="unknown")),
+        services=SimpleNamespace(async_call=async_call),
+    )
     record = SimpleNamespace(
         id="record-id",
         definition={

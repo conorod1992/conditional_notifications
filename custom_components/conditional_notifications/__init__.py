@@ -13,11 +13,13 @@ from .const import DOMAIN, PANEL_PATH, PANEL_URL, PLATFORMS, VERSION
 from .llm import async_register_llm_api
 from .optimized_manager import LifecycleNotificationManager
 from .services import async_register_services, async_unregister_services
+from .storage import NotificationStore
 from .websocket import async_register_websocket
 
 type ConditionalNotificationsConfigEntry = ConfigEntry[LifecycleNotificationManager]
 
-_PANEL_ASSET_REVISION = "reliability3"
+# Relative module imports do not inherit an entry-point query string.
+_PANEL_ASSET_PREFIX = f"/conditional_notifications_assets/{VERSION}-6"
 _PANEL_MODULE_FILES = (
     "conditional-notifications-panel.js",
     "conditional-notifications-panel-status.js",
@@ -29,6 +31,14 @@ _PANEL_MODULE_FILES = (
 )
 
 
+async def async_remove_entry(
+    hass: HomeAssistant, entry: ConditionalNotificationsConfigEntry
+) -> None:
+    """Reload and ordinary unload must never discard user watches."""
+    if entry.options.get("delete_data_on_remove") is True:
+        await NotificationStore(hass).async_remove()
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConditionalNotificationsConfigEntry
 ) -> bool:
@@ -37,6 +47,7 @@ async def async_setup_entry(
     domain_data.setdefault("subscribers", set())
 
     manager = LifecycleNotificationManager(hass, dict(entry.options))
+    manager.defer_before_start = True
     initialized = False
     try:
         await manager.async_initialize()
@@ -71,10 +82,12 @@ async def _async_register_entry(
         panel_file = panel_dir / "conditional-notifications-panel-performance.js"
         if not domain_data.get("static_paths_registered"):
             static_paths = [
-                StaticPathConfig(PANEL_URL, str(panel_file), cache_headers=False),
+                StaticPathConfig(
+                    f"{_PANEL_ASSET_PREFIX}{PANEL_URL}", str(panel_file), cache_headers=False
+                ),
                 *(
                     StaticPathConfig(
-                        f"/{filename}",
+                        f"{_PANEL_ASSET_PREFIX}/{filename}",
                         str(panel_dir / filename),
                         cache_headers=False,
                     )
@@ -92,7 +105,7 @@ async def _async_register_entry(
             config={
                 "_panel_custom": {
                     "name": "conditional-notifications-panel",
-                    "module_url": f"{PANEL_URL}?v={VERSION}-{_PANEL_ASSET_REVISION}",
+                    "module_url": f"{_PANEL_ASSET_PREFIX}{PANEL_URL}",
                     "embed_iframe": False,
                     "trust_external": False,
                     "handle_safe_area": True,

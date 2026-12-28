@@ -35,15 +35,20 @@ class LifecycleNotificationManager(NotificationManager):
         for key in [key for key in store if key[0] == record_id]:
             store.pop(key, None)
 
+    def _retarget_runtime(self, runtime: RuntimeSubscriptions, revision: int) -> None:
+        store = self._correlation_store()
+        if matches := store.pop((runtime.notification_id, runtime.revision), None):
+            store[(runtime.notification_id, revision)] = matches
+        super()._retarget_runtime(runtime, revision)
+
     async def _async_setup_window(
         self, record: NotificationRecord, runtime: RuntimeSubscriptions
     ) -> bool:
         """Release partial matches when a watch expires, is deleted or unloads."""
         if record.definition.get("match") == "all_within":
-            key = (record.id, runtime.revision)
 
             def clear_matches() -> None:
-                self._correlation_store().pop(key, None)
+                self._correlation_store().pop((record.id, runtime.revision), None)
 
             runtime.add(clear_matches)
         return await super()._async_setup_window(record, runtime)
@@ -83,8 +88,15 @@ class LifecycleNotificationManager(NotificationManager):
         key = (record.id, record.revision)
         store = self._correlation_store()
         matches = store.setdefault(key, {})
-        cutoff = current.timestamp() - window
+        # Later signals may finish authorization first. A delayed signal
+        # cannot displace a newer one or extend the window backwards.
+        stamp = current.timestamp()
+        if index in matches and matches[index][0].timestamp() > stamp:
+            return None
+        cutoff = stamp - window
         for old_index, (matched_at, _) in list(matches.items()):
+            if matched_at.timestamp() > stamp + window:
+                return None
             if matched_at.timestamp() < cutoff:
                 matches.pop(old_index, None)
 
@@ -94,8 +106,11 @@ class LifecycleNotificationManager(NotificationManager):
 
         ordered = [matches[item] for item in range(trigger_count)]
         store.pop(key, None)
-        first_at = min(item[0] for item in ordered)
-        last_at = max(item[0] for item in ordered)
+        # Local datetimes sharing a timezone compare by wall time during
+        # the repeated hour. Preserve the local offsets but order by instant.
+        times = [item[0] for item in ordered]
+        first_at = min(times, key=datetime.timestamp)
+        last_at = max(times, key=datetime.timestamp)
         combined = deepcopy(trigger)
         combined["matched_triggers"] = [item[1] for item in ordered]
         combined["correlation"] = {
@@ -208,13 +223,13 @@ class LifecycleNotificationManager(NotificationManager):
                 "rearmed",
                 "Conditional notification re-armed; runtime progress reset",
             )
-            cancelled = await self._async_save_published()
+            deferred_error = await self._async_save_published()
 
         # A previous active occurrence may have created a tagged persistent
         # notification. Re-arming explicitly abandons that occurrence.
         async_clear(self.hass, record.id)
         await self._async_finish_change(record, runtime)
-        return self._change_result("rearmed", record, cancelled)
+        return self._change_result("rearmed", record, deferred_error)
 
     async def _async_resolve_if_current(
         self, record: NotificationRecord, *, allow_delivery: bool = True
@@ -245,12 +260,10 @@ class LifecycleNotificationManager(NotificationManager):
             lambda state: self._resolution_context_for_state(record, definition, state) is not None,
         )
 
-        def duration_done(
-            record_id: str = record.id,
-            revision: int = record.revision,
-        ) -> None:
+        def duration_done() -> None:
+            # Cosmetic edits retarget this runtime without restarting the proof.
             self._schedule_task(
-                self._async_resolve_after_duration(record_id, revision),
+                self._async_resolve_after_duration(record.id, runtime.revision),
             )
 
         # If Home Assistant restarted, or the alert became active while the

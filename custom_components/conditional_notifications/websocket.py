@@ -10,7 +10,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
-from .manager import AmbiguousReference, DefinitionError, NotFound, RevisionConflict
+from .manager import (
+    AmbiguousReference,
+    DefinitionError,
+    NotFound,
+    RevisionConflict,
+    StorageUnconfirmed,
+)
 from .models import NotificationRecord
 from .native_manager import LifecycleNotificationManager
 from .security import can_mutate_record, require_mutation_access
@@ -30,6 +36,8 @@ def _send_error(connection: websocket_api.ActiveConnection, msg_id: int, err: Ex
         connection.send_result(msg_id, {"error": "ambiguous", "candidates": err.candidates})
     elif isinstance(err, DefinitionError):
         connection.send_error(msg_id, "invalid_definition", f"{err.field}: {err.message}")
+    elif isinstance(err, StorageUnconfirmed):
+        connection.send_error(msg_id, "storage_unconfirmed", str(err))
     elif isinstance(err, RevisionConflict):
         connection.send_error(msg_id, "revision_conflict", str(err))
     elif isinstance(err, NotFound):
@@ -275,6 +283,7 @@ async def ws_quarantine(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{WS_TYPE}/recover",
+        vol.Optional("take_ownership"): bool,
         vol.Required("notification_id"): cv.string,
         vol.Required("definition"): dict,
     }
@@ -291,8 +300,28 @@ async def ws_recover(
                 msg["definition"],
                 connection.user.id,
                 connection.user.is_admin,
+                take_ownership=msg.get("take_ownership", False),
             ),
         )
+    except Exception as err:
+        _send_error(connection, msg["id"], err)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{WS_TYPE}/delete_quarantined",
+        vol.Required("notification_id"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def ws_delete_quarantined(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    try:
+        await _manager(hass).async_delete_quarantined(
+            msg["notification_id"], connection.user.id, connection.user.is_admin
+        )
+        connection.send_result(msg["id"], {"deleted": True})
     except Exception as err:
         _send_error(connection, msg["id"], err)
 
@@ -348,6 +377,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_preferences,
         ws_quarantine,
         ws_recover,
+        ws_delete_quarantined,
         ws_subscribe,
     ):
         websocket_api.async_register_command(hass, command)

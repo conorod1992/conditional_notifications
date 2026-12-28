@@ -206,7 +206,7 @@ async def test_changing_to_no_event_expiry_forgets_old_qualifying_event(manager)
 
 @pytest.mark.asyncio
 async def test_semantic_edit_rearms_an_expired_watch(manager):
-    created = await manager.async_create(definition(expires_at="2026-01-01T00:00:00+00:00"), "u1")
+    created = await manager.async_create(definition(expires_at="2098-01-01T00:00:00+00:00"), "u1")
     record = manager.store.records[created["id"]]
     record.status = "expired"
     record.enabled = False
